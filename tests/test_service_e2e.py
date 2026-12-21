@@ -1,0 +1,166 @@
+"""End-to-end tests of FinanceService (NL -> mocked Ollama -> SQLite -> formatted tables)."""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+import respx
+
+from finance_bot.bot import (
+    build_batch_keyboard,
+    build_category_keyboard,
+    build_entry_keyboard,
+    build_wallet_keyboard,
+)
+from finance_bot.db import FinanceDB
+from finance_bot.parser import OllamaParser
+from finance_bot.service import FinanceService
+
+USER_ID = 4242
+
+
+def _ollama_ok(payload: dict) -> httpx.Response:
+    return httpx.Response(200, json={"message": {"content": json.dumps(payload)}})
+
+
+@respx.mock
+async def test_full_natural_language_lifecycle() -> None:
+    db = FinanceDB(":memory:", default_currency="BDT", default_wallet="cash", timezone="Asia/Dhaka")
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b")
+    service = FinanceService(db, parser)
+
+    respx.post("http://ollama.local:11434/api/chat").mock(
+        side_effect=[
+            # 1. "set cash balance 5000"
+            _ollama_ok({"intent": "set_balance", "balance_update": {"wallet": "cash", "amount": 5000}}),
+            # 2. "rickshaw 10tk and Food order 100tk bkash"
+            _ollama_ok(
+                {
+                    "intent": "log",
+                    "entries": [
+                        {"kind": "expense", "amount": 10, "category": "Transport", "description": "rickshaw", "wallet": None},
+                        {"kind": "expense", "amount": 100, "category": "Food", "description": "Food order", "wallet": "bkash"},
+                    ],
+                }
+            ),
+            # 3. "owe Rahim 500 for dinner"
+            _ollama_ok(
+                {
+                    "intent": "log",
+                    "entries": [
+                        {
+                            "kind": "borrow",
+                            "amount": 500,
+                            "category": "Debt",
+                            "description": "dinner",
+                            "wallet": None,
+                            "affects_wallet": False,
+                            "counterparty": "Rahim",
+                        }
+                    ],
+                }
+            ),
+            # 4. "paid Rahim 200 back"
+            _ollama_ok(
+                {
+                    "intent": "log",
+                    "entries": [
+                        {
+                            "kind": "repay",
+                            "amount": 200,
+                            "category": "Debt",
+                            "description": "partial repay",
+                            "wallet": "cash",
+                            "affects_wallet": True,
+                            "counterparty": "Rahim",
+                        }
+                    ],
+                }
+            ),
+            # 5. "how much I owe money"
+            _ollama_ok(
+                {
+                    "intent": "query",
+                    "query": {"query_type": "debts_owed_by_me", "period": "all"},
+                }
+            ),
+            # 6. "show food expenses this month"
+            _ollama_ok(
+                {
+                    "intent": "query",
+                    "query": {
+                        "query_type": "transactions",
+                        "period": "this_month",
+                        "category": "Food",
+                        "kind": "expense",
+                    },
+                }
+            ),
+        ]
+    )
+
+    try:
+        r1 = await service.handle_natural_language(USER_ID, "set cash balance 5000")
+        assert "5,000 BDT" in r1.html
+
+        r2 = await service.handle_natural_language(USER_ID, "rickshaw 10tk and Food order 100tk bkash")
+        assert len(r2.logged_txs) == 2
+        assert "Logged 2 entries" in r2.html
+        assert "<pre>" in r2.html
+
+        r3 = await service.handle_natural_language(USER_ID, "owe Rahim 500 for dinner")
+        assert len(r3.logged_txs) == 1
+        assert "None (IOU only)" in r3.html
+
+        r4 = await service.handle_natural_language(USER_ID, "paid Rahim 200 back")
+        assert len(r4.logged_txs) == 1
+
+        # Ask "how much I owe money" -> deterministic math says 500 - 200 = 300!
+        r5 = await service.handle_natural_language(USER_ID, "how much I owe money")
+        assert "Money You Owe" in r5.html
+        assert "Rahim" in r5.html
+        assert "300" in r5.html
+
+        # Ask for food table
+        r6 = await service.handle_natural_language(USER_ID, "show food expenses this month")
+        assert "Food order" in r6.html
+        assert "-100" in r6.html
+
+        # Inline edit amount on rickshaw entry (#1) from 10 -> 25
+        rickshaw_id = r2.logged_txs[0].id
+        ok, edit_html = service.update_entry_amount(USER_ID, rickshaw_id, "25tk")
+        assert ok is True
+        assert "25 BDT" in edit_html
+        # Cash balance: 5000 - 25 (rickshaw) - 200 (repay Rahim) = 4,775
+        bal_html = service.get_balances_html(USER_ID)
+        assert "4,775" in bal_html
+
+        # Undo latest (the 200 repayment) -> I owe Rahim 500 again, Cash goes back to 4,975
+        undone_tx, undo_html = service.undo_latest(USER_ID)
+        assert undone_tx is not None
+        assert "Undone" in undo_html
+        assert "500" in service.get_debts_html(USER_ID, direction="owed_by_me")
+        assert "4,975" in service.get_balances_html(USER_ID)
+    finally:
+        await parser.aclose()
+        db.close()
+
+
+def test_inline_keyboards_build_expected_callbacks() -> None:
+    kb = build_entry_keyboard(7)
+    callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+    assert callbacks == ["catmenu:7", "walmenu:7", "amtprompt:7", "undo:7"]
+
+    cat_kb = build_category_keyboard(7, "expense")
+    cat_cbs = [btn.callback_data for row in cat_kb.inline_keyboard for btn in row]
+    assert "setcat:7:Food" in cat_cbs
+    assert "setcat:7:Transport" in cat_cbs
+    assert cat_cbs[-1] == "menu:7"
+
+    wal_kb = build_wallet_keyboard(7, [("cash", "Cash"), ("bkash", "bKash")], allow_iou=True)
+    wal_cbs = [btn.callback_data for row in wal_kb.inline_keyboard for btn in row]
+    assert "setwal:7:bkash" in wal_cbs
+    assert "setiou:7" in wal_cbs
+    assert wal_cbs[-1] == "menu:7"

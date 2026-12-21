@@ -1,0 +1,786 @@
+"""SQLite persistence and deterministic financial math engine."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Literal, Optional
+from zoneinfo import ZoneInfo
+
+from .models import (
+    CategorySummaryRow,
+    DEFAULT_WALLETS,
+    DebtSummaryRow,
+    PeriodSummary,
+    PeriodType,
+    TransactionKind,
+    TransactionRecord,
+    WalletBalance,
+)
+
+WALLET_ALIASES: dict[str, str] = {
+    "cash": "cash",
+    "pocket": "cash",
+    "hand": "cash",
+    "in hand": "cash",
+    "bkash": "bkash",
+    "b-kash": "bkash",
+    "b kash": "bkash",
+    "bikash": "bkash",
+    "nagad": "nagad",
+    "nogod": "nagad",
+    "bank": "bank",
+    "bank account": "bank",
+    "card": "bank",
+    "debit": "bank",
+    "debit card": "bank",
+}
+
+
+def normalize_wallet_slug(name: str) -> str:
+    """Normalize a user-provided wallet name to a canonical lowercase slug."""
+    cleaned = " ".join(name.strip().lower().split())
+    if cleaned in WALLET_ALIASES:
+        return WALLET_ALIASES[cleaned]
+    return cleaned.replace(" ", "_")
+
+
+def resolve_period(
+    period: PeriodType,
+    today: date,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str], str]:
+    """Resolve a named or custom period into (date_from_iso, date_to_iso, label)."""
+    if period == "today":
+        iso = today.isoformat()
+        return iso, iso, f"Today ({iso})"
+    if period == "yesterday":
+        y = today - timedelta(days=1)
+        iso = y.isoformat()
+        return iso, iso, f"Yesterday ({iso})"
+    if period == "this_week":
+        start = today - timedelta(days=today.weekday())
+        return start.isoformat(), today.isoformat(), f"This Week ({start.isoformat()} to {today.isoformat()})"
+    if period == "last_7_days":
+        start = today - timedelta(days=6)
+        return start.isoformat(), today.isoformat(), f"Last 7 Days ({start.isoformat()} to {today.isoformat()})"
+    if period == "this_month":
+        start = today.replace(day=1)
+        return start.isoformat(), today.isoformat(), today.strftime("%B %Y")
+    if period == "last_month":
+        first_this = today.replace(day=1)
+        last_prev = first_this - timedelta(days=1)
+        first_prev = last_prev.replace(day=1)
+        return first_prev.isoformat(), last_prev.isoformat(), first_prev.strftime("%B %Y")
+    if period == "this_year":
+        start = today.replace(month=1, day=1)
+        return start.isoformat(), today.isoformat(), str(today.year)
+    if period == "custom":
+        label_from = date_from or "..."
+        label_to = date_to or "..."
+        return date_from, date_to, f"{label_from} to {label_to}"
+    return None, None, "All Time"
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS wallets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    initial_balance_minor INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('expense', 'income', 'transfer', 'borrow', 'lend', 'repay', 'collect')),
+    amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
+    currency TEXT NOT NULL DEFAULT 'BDT',
+    category TEXT NOT NULL DEFAULT 'Other',
+    description TEXT NOT NULL DEFAULT '',
+    wallet_id INTEGER REFERENCES wallets(id),
+    to_wallet_id INTEGER REFERENCES wallets(id),
+    affects_wallet INTEGER NOT NULL DEFAULT 1 CHECK(affects_wallet IN (0, 1)),
+    counterparty TEXT,
+    occurred_at TEXT NOT NULL,
+    raw_text TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_tx_user_date
+    ON transactions(user_id, occurred_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tx_user_kind
+    ON transactions(user_id, kind);
+CREATE INDEX IF NOT EXISTS idx_tx_user_counterparty
+    ON transactions(user_id, lower(counterparty));
+"""
+
+_TX_SELECT = """
+SELECT
+    t.id,
+    t.user_id,
+    t.kind,
+    t.amount_minor,
+    t.currency,
+    t.category,
+    t.description,
+    t.wallet_id,
+    w1.name AS wallet_name,
+    w1.display_name AS wallet_display,
+    t.to_wallet_id,
+    w2.name AS to_wallet_name,
+    w2.display_name AS to_wallet_display,
+    t.affects_wallet,
+    t.counterparty,
+    t.occurred_at,
+    t.raw_text,
+    t.created_at,
+    t.deleted_at
+FROM transactions t
+LEFT JOIN wallets w1 ON w1.id = t.wallet_id
+LEFT JOIN wallets w2 ON w2.id = t.to_wallet_id
+"""
+
+
+class FinanceDB:
+    """Thread-safe SQLite database wrapper for personal finance tracking."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        default_currency: str = "BDT",
+        default_wallet: str = "cash",
+        timezone: str = "Asia/Dhaka",
+    ) -> None:
+        self.db_path = str(db_path)
+        self.default_currency = default_currency
+        self.default_wallet = normalize_wallet_slug(default_wallet)
+        self.tzinfo = ZoneInfo(timezone)
+        self._lock = threading.RLock()
+
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            if self.db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode = WAL;")
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
+            self._conn.executescript(SCHEMA_SQL)
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _now_iso(self) -> str:
+        return datetime.now(self.tzinfo).isoformat(timespec="seconds")
+
+    def today(self) -> date:
+        return datetime.now(self.tzinfo).date()
+
+    # ------------------------------------------------------------------
+    # Wallets
+    # ------------------------------------------------------------------
+    def ensure_user_wallets(self, user_id: int) -> None:
+        now = self._now_iso()
+        with self._lock:
+            for slug, display in DEFAULT_WALLETS:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO wallets (user_id, name, display_name, initial_balance_minor, created_at)
+                    VALUES (?, ?, ?, 0, ?)
+                    """,
+                    (user_id, slug, display, now),
+                )
+            self._conn.commit()
+
+    def add_wallet(
+        self,
+        user_id: int,
+        display_name: str,
+        initial_balance_minor: int = 0,
+    ) -> WalletBalance:
+        self.ensure_user_wallets(user_id)
+        cleaned_display = " ".join(display_name.strip().split())
+        if not cleaned_display:
+            raise ValueError("Wallet name cannot be empty.")
+        slug = normalize_wallet_slug(cleaned_display)
+        now = self._now_iso()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT id FROM wallets WHERE user_id = ? AND name = ?",
+                (user_id, slug),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(f"Wallet '{cleaned_display}' already exists.")
+            cur = self._conn.execute(
+                """
+                INSERT INTO wallets (user_id, name, display_name, initial_balance_minor, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (user_id, slug, cleaned_display, initial_balance_minor, now),
+            )
+            self._conn.commit()
+            wallet_id = int(cur.lastrowid)
+        return self.get_wallet_balance_by_id(user_id, wallet_id)
+
+    def _resolve_wallet_row(self, user_id: int, wallet_name: Optional[str]) -> sqlite3.Row:
+        self.ensure_user_wallets(user_id)
+        if not wallet_name:
+            slug = self.default_wallet
+        else:
+            raw_slug = " ".join(wallet_name.strip().lower().split()).replace(" ", "_")
+            # Check exact custom wallet first before alias mapping
+            row = self._conn.execute(
+                "SELECT * FROM wallets WHERE user_id = ? AND (name = ? OR lower(display_name) = ?)",
+                (user_id, raw_slug, wallet_name.strip().lower()),
+            ).fetchone()
+            if row is not None:
+                return row
+            slug = normalize_wallet_slug(wallet_name)
+
+        row = self._conn.execute(
+            "SELECT * FROM wallets WHERE user_id = ? AND name = ?",
+            (user_id, slug),
+        ).fetchone()
+        if row is not None:
+            return row
+        raise ValueError(f"Unknown wallet '{wallet_name}'. Use /addwallet {wallet_name} to create it.")
+
+    def list_wallet_names(self, user_id: int) -> list[tuple[str, str]]:
+        self.ensure_user_wallets(user_id)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT name, display_name FROM wallets WHERE user_id = ? ORDER BY id ASC",
+                (user_id,),
+            ).fetchall()
+        return [(str(r["name"]), str(r["display_name"])) for r in rows]
+
+    def get_wallet_balances(self, user_id: int) -> list[WalletBalance]:
+        self.ensure_user_wallets(user_id)
+        sql = """
+        SELECT
+            w.id,
+            w.name,
+            w.display_name,
+            w.initial_balance_minor,
+            w.initial_balance_minor + COALESCE((
+                SELECT SUM(
+                    CASE
+                        WHEN t.kind = 'income' AND t.wallet_id = w.id THEN t.amount_minor
+                        WHEN t.kind = 'expense' AND t.wallet_id = w.id THEN -t.amount_minor
+                        WHEN t.kind = 'transfer' AND t.wallet_id = w.id THEN -t.amount_minor
+                        WHEN t.kind = 'transfer' AND t.to_wallet_id = w.id THEN t.amount_minor
+                        WHEN t.kind = 'borrow' AND t.wallet_id = w.id AND t.affects_wallet = 1 THEN t.amount_minor
+                        WHEN t.kind = 'lend' AND t.wallet_id = w.id AND t.affects_wallet = 1 THEN -t.amount_minor
+                        WHEN t.kind = 'repay' AND t.wallet_id = w.id AND t.affects_wallet = 1 THEN -t.amount_minor
+                        WHEN t.kind = 'collect' AND t.wallet_id = w.id AND t.affects_wallet = 1 THEN t.amount_minor
+                        ELSE 0
+                    END
+                )
+                FROM transactions t
+                WHERE t.user_id = w.user_id
+                  AND t.deleted_at IS NULL
+                  AND (t.wallet_id = w.id OR t.to_wallet_id = w.id)
+            ), 0) AS balance_minor
+        FROM wallets w
+        WHERE w.user_id = ?
+        ORDER BY w.id ASC
+        """
+        with self._lock:
+            rows = self._conn.execute(sql, (user_id,)).fetchall()
+        return [
+            WalletBalance(
+                id=int(r["id"]),
+                name=str(r["name"]),
+                display_name=str(r["display_name"]),
+                initial_balance_minor=int(r["initial_balance_minor"]),
+                balance_minor=int(r["balance_minor"]),
+            )
+            for r in rows
+        ]
+
+    def get_wallet_balance_by_id(self, user_id: int, wallet_id: int) -> WalletBalance:
+        for wb in self.get_wallet_balances(user_id):
+            if wb.id == wallet_id:
+                return wb
+        raise ValueError(f"Wallet id {wallet_id} not found.")
+
+    def set_wallet_balance(
+        self,
+        user_id: int,
+        wallet_name: str,
+        target_balance_minor: int,
+    ) -> WalletBalance:
+        """Adjust a wallet's initial balance so its computed balance equals target_balance_minor."""
+        with self._lock:
+            wallet_row = self._resolve_wallet_row(user_id, wallet_name)
+            wallet_id = int(wallet_row["id"])
+            current = self.get_wallet_balance_by_id(user_id, wallet_id)
+            ledger_delta = current.balance_minor - current.initial_balance_minor
+            new_initial = target_balance_minor - ledger_delta
+            self._conn.execute(
+                "UPDATE wallets SET initial_balance_minor = ? WHERE id = ? AND user_id = ?",
+                (new_initial, wallet_id, user_id),
+            )
+            self._conn.commit()
+        return self.get_wallet_balance_by_id(user_id, wallet_id)
+
+    # ------------------------------------------------------------------
+    # Transactions (CRUD + Undo / Restore)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_tx(row: sqlite3.Row) -> TransactionRecord:
+        return TransactionRecord(
+            id=int(row["id"]),
+            user_id=int(row["user_id"]),
+            kind=row["kind"],
+            amount_minor=int(row["amount_minor"]),
+            currency=str(row["currency"]),
+            category=str(row["category"]),
+            description=str(row["description"]),
+            wallet_id=int(row["wallet_id"]) if row["wallet_id"] is not None else None,
+            wallet_name=str(row["wallet_name"]) if row["wallet_name"] is not None else None,
+            wallet_display=str(row["wallet_display"]) if row["wallet_display"] is not None else None,
+            to_wallet_id=int(row["to_wallet_id"]) if row["to_wallet_id"] is not None else None,
+            to_wallet_name=str(row["to_wallet_name"]) if row["to_wallet_name"] is not None else None,
+            to_wallet_display=str(row["to_wallet_display"]) if row["to_wallet_display"] is not None else None,
+            affects_wallet=bool(row["affects_wallet"]),
+            counterparty=str(row["counterparty"]) if row["counterparty"] is not None else None,
+            occurred_at=str(row["occurred_at"]),
+            raw_text=str(row["raw_text"]),
+            created_at=str(row["created_at"]),
+            deleted_at=str(row["deleted_at"]) if row["deleted_at"] is not None else None,
+        )
+
+    def add_transaction(
+        self,
+        user_id: int,
+        *,
+        kind: TransactionKind,
+        amount_minor: int,
+        category: str = "Other",
+        description: str = "",
+        wallet_name: Optional[str] = None,
+        to_wallet_name: Optional[str] = None,
+        affects_wallet: bool = True,
+        counterparty: Optional[str] = None,
+        occurred_at: Optional[str] = None,
+        raw_text: str = "",
+        currency: Optional[str] = None,
+    ) -> TransactionRecord:
+        if amount_minor <= 0:
+            raise ValueError("Amount must be greater than zero.")
+
+        with self._lock:
+            self.ensure_user_wallets(user_id)
+
+            wallet_id: Optional[int] = None
+            to_wallet_id: Optional[int] = None
+
+            if kind == "transfer":
+                affects_wallet = True
+                w_from = self._resolve_wallet_row(user_id, wallet_name)
+                if not to_wallet_name:
+                    raise ValueError("Transfer requires a destination wallet.")
+                w_to = self._resolve_wallet_row(user_id, to_wallet_name)
+                if int(w_from["id"]) == int(w_to["id"]):
+                    raise ValueError("Source and destination wallets must be different.")
+                wallet_id = int(w_from["id"])
+                to_wallet_id = int(w_to["id"])
+                category = "Transfer"
+            elif kind in {"expense", "income"}:
+                affects_wallet = True
+                w = self._resolve_wallet_row(user_id, wallet_name)
+                wallet_id = int(w["id"])
+            elif kind in {"borrow", "lend", "repay", "collect"}:
+                if not counterparty or not counterparty.strip():
+                    raise ValueError(f"'{kind}' requires a person/counterparty name.")
+                counterparty = " ".join(counterparty.strip().split())
+                if kind in {"repay", "collect"}:
+                    affects_wallet = True
+                if affects_wallet:
+                    w = self._resolve_wallet_row(user_id, wallet_name)
+                    wallet_id = int(w["id"])
+                else:
+                    wallet_id = None
+                if not category or category == "Other":
+                    category = "Debt"
+            else:
+                raise ValueError(f"Unsupported transaction kind: {kind}")
+
+            tx_date = occurred_at or self.today().isoformat()
+            now = self._now_iso()
+            cur = self._conn.execute(
+                """
+                INSERT INTO transactions (
+                    user_id, kind, amount_minor, currency, category, description,
+                    wallet_id, to_wallet_id, affects_wallet, counterparty,
+                    occurred_at, raw_text, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    kind,
+                    amount_minor,
+                    currency or self.default_currency,
+                    category.strip().title() if category else "Other",
+                    description.strip(),
+                    wallet_id,
+                    to_wallet_id,
+                    1 if affects_wallet else 0,
+                    counterparty,
+                    tx_date,
+                    raw_text,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            tx_id = int(cur.lastrowid)
+
+        record = self.get_transaction(user_id, tx_id)
+        assert record is not None
+        return record
+
+    def get_transaction(
+        self,
+        user_id: int,
+        tx_id: int,
+        *,
+        include_deleted: bool = False,
+    ) -> Optional[TransactionRecord]:
+        sql = f"{_TX_SELECT} WHERE t.user_id = ? AND t.id = ?"
+        if not include_deleted:
+            sql += " AND t.deleted_at IS NULL"
+        with self._lock:
+            row = self._conn.execute(sql, (user_id, tx_id)).fetchone()
+        return self._row_to_tx(row) if row is not None else None
+
+    def get_latest_transaction(self, user_id: int) -> Optional[TransactionRecord]:
+        sql = f"{_TX_SELECT} WHERE t.user_id = ? AND t.deleted_at IS NULL ORDER BY t.id DESC LIMIT 1"
+        with self._lock:
+            row = self._conn.execute(sql, (user_id,)).fetchone()
+        return self._row_to_tx(row) if row is not None else None
+
+    def update_transaction(
+        self,
+        user_id: int,
+        tx_id: int,
+        *,
+        category: Optional[str] = None,
+        wallet_name: Optional[str] = None,
+        to_wallet_name: Optional[str] = None,
+        amount_minor: Optional[int] = None,
+        description: Optional[str] = None,
+        affects_wallet: Optional[bool] = None,
+    ) -> Optional[TransactionRecord]:
+        with self._lock:
+            existing = self.get_transaction(user_id, tx_id, include_deleted=False)
+            if existing is None:
+                return None
+
+            updates: list[str] = []
+            params: list[object] = []
+
+            if category is not None:
+                updates.append("category = ?")
+                params.append(category.strip().title())
+
+            if wallet_name is not None:
+                w = self._resolve_wallet_row(user_id, wallet_name)
+                if existing.kind == "transfer" and existing.to_wallet_id == int(w["id"]):
+                    raise ValueError("Source and destination wallets cannot be the same.")
+                updates.append("wallet_id = ?")
+                params.append(int(w["id"]))
+                if not existing.affects_wallet:
+                    updates.append("affects_wallet = 1")
+
+            if to_wallet_name is not None:
+                if existing.kind != "transfer":
+                    raise ValueError("Only transfers have a destination wallet.")
+                w_to = self._resolve_wallet_row(user_id, to_wallet_name)
+                if existing.wallet_id == int(w_to["id"]):
+                    raise ValueError("Source and destination wallets cannot be the same.")
+                updates.append("to_wallet_id = ?")
+                params.append(int(w_to["id"]))
+
+            if amount_minor is not None:
+                if amount_minor <= 0:
+                    raise ValueError("Amount must be greater than zero.")
+                updates.append("amount_minor = ?")
+                params.append(amount_minor)
+
+            if description is not None:
+                updates.append("description = ?")
+                params.append(description.strip())
+
+            if affects_wallet is not None and wallet_name is None:
+                updates.append("affects_wallet = ?")
+                params.append(1 if affects_wallet else 0)
+                if not affects_wallet:
+                    updates.append("wallet_id = NULL")
+                elif existing.wallet_id is None:
+                    w = self._resolve_wallet_row(user_id, None)
+                    updates.append("wallet_id = ?")
+                    params.append(int(w["id"]))
+
+            if updates:
+                params.extend([user_id, tx_id])
+                self._conn.execute(
+                    f"UPDATE transactions SET {', '.join(updates)} WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
+                    params,
+                )
+                self._conn.commit()
+
+        return self.get_transaction(user_id, tx_id)
+
+    def soft_delete_transaction(self, user_id: int, tx_id: int) -> Optional[TransactionRecord]:
+        now = self._now_iso()
+        with self._lock:
+            existing = self.get_transaction(user_id, tx_id, include_deleted=False)
+            if existing is None:
+                return None
+            self._conn.execute(
+                "UPDATE transactions SET deleted_at = ? WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
+                (now, user_id, tx_id),
+            )
+            self._conn.commit()
+        return self.get_transaction(user_id, tx_id, include_deleted=True)
+
+    def restore_transaction(self, user_id: int, tx_id: int) -> Optional[TransactionRecord]:
+        with self._lock:
+            existing = self.get_transaction(user_id, tx_id, include_deleted=True)
+            if existing is None or existing.deleted_at is None:
+                return None
+            self._conn.execute(
+                "UPDATE transactions SET deleted_at = NULL WHERE user_id = ? AND id = ?",
+                (user_id, tx_id),
+            )
+            self._conn.commit()
+        return self.get_transaction(user_id, tx_id)
+
+    # ------------------------------------------------------------------
+    # Deterministic Queries & Summaries
+    # ------------------------------------------------------------------
+    def query_transactions(
+        self,
+        user_id: int,
+        *,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        category: Optional[str] = None,
+        wallet_name: Optional[str] = None,
+        kind: Optional[TransactionKind] = None,
+        person: Optional[str] = None,
+        limit: int = 20,
+    ) -> list[TransactionRecord]:
+        clauses = ["t.user_id = ?", "t.deleted_at IS NULL"]
+        params: list[object] = [user_id]
+
+        if date_from:
+            clauses.append("t.occurred_at >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("t.occurred_at <= ?")
+            params.append(date_to)
+        if category:
+            clauses.append("lower(t.category) = lower(?)")
+            params.append(category.strip())
+        if wallet_name:
+            slug = normalize_wallet_slug(wallet_name)
+            clauses.append(
+                "(lower(w1.name) = ? OR lower(w1.display_name) = lower(?) "
+                "OR lower(w2.name) = ? OR lower(w2.display_name) = lower(?))"
+            )
+            params.extend([slug, wallet_name.strip(), slug, wallet_name.strip()])
+        if kind:
+            clauses.append("t.kind = ?")
+            params.append(kind)
+        if person:
+            clauses.append("lower(t.counterparty) LIKE lower(?)")
+            params.append(f"%{person.strip()}%")
+
+        params.append(max(1, min(limit, 100)))
+        sql = (
+            f"{_TX_SELECT} "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY t.occurred_at DESC, t.id DESC "
+            "LIMIT ?"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [self._row_to_tx(r) for r in rows]
+
+    def get_period_summary(
+        self,
+        user_id: int,
+        *,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        period_label: str = "Summary",
+        category: Optional[str] = None,
+        wallet_name: Optional[str] = None,
+    ) -> PeriodSummary:
+        clauses = ["t.user_id = ?", "t.deleted_at IS NULL", "t.kind IN ('expense', 'income')"]
+        params: list[object] = [user_id]
+
+        if date_from:
+            clauses.append("t.occurred_at >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("t.occurred_at <= ?")
+            params.append(date_to)
+        if category:
+            clauses.append("lower(t.category) = lower(?)")
+            params.append(category.strip())
+        if wallet_name:
+            slug = normalize_wallet_slug(wallet_name)
+            clauses.append("(lower(w.name) = ? OR lower(w.display_name) = lower(?))")
+            params.extend([slug, wallet_name.strip()])
+
+        sql = f"""
+        SELECT
+            t.kind,
+            t.category,
+            SUM(t.amount_minor) AS total_minor,
+            COUNT(*) AS tx_count
+        FROM transactions t
+        LEFT JOIN wallets w ON w.id = t.wallet_id
+        WHERE {' AND '.join(clauses)}
+        GROUP BY t.kind, t.category
+        ORDER BY total_minor DESC, t.category ASC
+        """
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+
+        total_income = 0
+        total_expense = 0
+        tx_count = 0
+        expense_cats: list[CategorySummaryRow] = []
+        income_cats: list[CategorySummaryRow] = []
+
+        for r in rows:
+            amount = int(r["total_minor"])
+            cnt = int(r["tx_count"])
+            tx_count += cnt
+            row_obj = CategorySummaryRow(category=str(r["category"]), total_minor=amount, count=cnt)
+            if r["kind"] == "expense":
+                total_expense += amount
+                expense_cats.append(row_obj)
+            elif r["kind"] == "income":
+                total_income += amount
+                income_cats.append(row_obj)
+
+        return PeriodSummary(
+            period_label=period_label,
+            date_from=date_from,
+            date_to=date_to,
+            total_income_minor=total_income,
+            total_expense_minor=total_expense,
+            net_minor=total_income - total_expense,
+            expense_by_category=expense_cats,
+            income_by_category=income_cats,
+            transaction_count=tx_count,
+        )
+
+    def get_debt_summary(
+        self,
+        user_id: int,
+        *,
+        direction: Literal["owed_by_me", "owed_to_me", "all"] = "all",
+        person: Optional[str] = None,
+    ) -> list[DebtSummaryRow]:
+        clauses = [
+            "user_id = ?",
+            "deleted_at IS NULL",
+            "kind IN ('borrow', 'lend', 'repay', 'collect')",
+            "counterparty IS NOT NULL",
+            "TRIM(counterparty) != ''",
+        ]
+        params: list[object] = [user_id]
+        if person:
+            clauses.append("lower(counterparty) LIKE lower(?)")
+            params.append(f"%{person.strip()}%")
+
+        sql = f"""
+        SELECT
+            lower(trim(counterparty)) AS key_name,
+            MAX(counterparty) AS display_name,
+            SUM(CASE WHEN kind = 'borrow' THEN amount_minor ELSE 0 END) -
+            SUM(CASE WHEN kind = 'repay' THEN amount_minor ELSE 0 END) AS i_owe_minor,
+            SUM(CASE WHEN kind = 'lend' THEN amount_minor ELSE 0 END) -
+            SUM(CASE WHEN kind = 'collect' THEN amount_minor ELSE 0 END) AS owed_to_me_minor,
+            COUNT(*) AS entry_count
+        FROM transactions
+        WHERE {' AND '.join(clauses)}
+        GROUP BY lower(trim(counterparty))
+        """
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+
+        results: list[DebtSummaryRow] = []
+        for r in rows:
+            i_owe = int(r["i_owe_minor"])
+            owed_to_me = int(r["owed_to_me_minor"])
+            net = owed_to_me - i_owe
+            if net == 0 and person is None:
+                continue
+            if direction == "owed_by_me" and net >= 0:
+                continue
+            if direction == "owed_to_me" and net <= 0:
+                continue
+            results.append(
+                DebtSummaryRow(
+                    counterparty=str(r["display_name"]),
+                    i_owe_minor=max(0, -net),
+                    owed_to_me_minor=max(0, net),
+                    net_minor=net,
+                    entry_count=int(r["entry_count"]),
+                )
+            )
+
+        if direction == "owed_by_me":
+            results.sort(key=lambda x: (-x.i_owe_minor, x.counterparty.lower()))
+        elif direction == "owed_to_me":
+            results.sort(key=lambda x: (-x.owed_to_me_minor, x.counterparty.lower()))
+        else:
+            results.sort(key=lambda x: (-abs(x.net_minor), x.counterparty.lower()))
+        return results
+
+    def get_stats(self, user_id: int) -> dict[str, int]:
+        self.ensure_user_wallets(user_id)
+        with self._lock:
+            tx_active = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM transactions WHERE user_id = ? AND deleted_at IS NULL",
+                    (user_id,),
+                ).fetchone()[0]
+            )
+            tx_deleted = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM transactions WHERE user_id = ? AND deleted_at IS NOT NULL",
+                    (user_id,),
+                ).fetchone()[0]
+            )
+            wallet_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM wallets WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()[0]
+            )
+        return {
+            "active_transactions": tx_active,
+            "deleted_transactions": tx_deleted,
+            "wallets": wallet_count,
+        }

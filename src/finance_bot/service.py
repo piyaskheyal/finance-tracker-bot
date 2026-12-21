@@ -1,0 +1,316 @@
+"""Application service layer coordinating parser, SQLite ledger, and formatters."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from html import escape
+from typing import Literal, Optional
+
+from .db import FinanceDB, resolve_period
+from .formatter import (
+    format_amount,
+    format_balances_table,
+    format_debts_table,
+    format_logged_batch,
+    format_logged_entry,
+    format_summary_report,
+    format_transactions_table,
+    format_undone_entry,
+)
+from .models import (
+    ParsedQuery,
+    PeriodType,
+    TransactionRecord,
+    WalletBalance,
+    to_minor_units,
+)
+from .parser import OllamaConnectionError, OllamaParser, ParserOutputError
+
+
+@dataclass
+class ServiceResponse:
+    html: str
+    logged_txs: list[TransactionRecord] = field(default_factory=list)
+
+
+class FinanceService:
+    """Orchestrates NL parsing, deterministic database operations, and response rendering."""
+
+    def __init__(self, db: FinanceDB, parser: OllamaParser) -> None:
+        self.db = db
+        self.parser = parser
+
+    @property
+    def currency(self) -> str:
+        return self.db.default_currency
+
+    def _wallet_balance_map(self, user_id: int) -> dict[int, WalletBalance]:
+        return {wb.id: wb for wb in self.db.get_wallet_balances(user_id)}
+
+    async def handle_natural_language(self, user_id: int, text: str) -> ServiceResponse:
+        self.db.ensure_user_wallets(user_id)
+        wallet_names = [slug for slug, _ in self.db.list_wallet_names(user_id)]
+
+        try:
+            parsed = await self.parser.parse(
+                text,
+                today=self.db.today(),
+                wallets=wallet_names,
+            )
+        except OllamaConnectionError as exc:
+            return ServiceResponse(
+                html=(
+                    "<b>Ollama Connection Error</b>\n"
+                    f"{escape(str(exc))}\n\n"
+                    "<i>Check that Ollama is running on your homeserver and try /status.</i>"
+                )
+            )
+        except ParserOutputError as exc:
+            return ServiceResponse(
+                html=(
+                    "<b>Couldn't parse that message cleanly.</b>\n"
+                    f"<i>{escape(str(exc))}</i>\n\n"
+                    "Try something like: <code>rickshaw 10tk</code> or <code>how much I owe money</code>."
+                )
+            )
+
+        if parsed.intent == "log" and parsed.entries:
+            logged: list[TransactionRecord] = []
+            errors: list[str] = []
+            for entry in parsed.entries:
+                try:
+                    tx = self.db.add_transaction(
+                        user_id,
+                        kind=entry.kind,
+                        amount_minor=to_minor_units(entry.amount),
+                        category=entry.category,
+                        description=entry.description,
+                        wallet_name=entry.wallet,
+                        to_wallet_name=entry.to_wallet,
+                        affects_wallet=entry.affects_wallet,
+                        counterparty=entry.counterparty,
+                        occurred_at=entry.date,
+                        raw_text=text,
+                    )
+                    logged.append(tx)
+                except ValueError as exc:
+                    errors.append(str(exc))
+
+            if not logged:
+                return ServiceResponse(
+                    html="<b>Could not save entry:</b>\n" + "\n".join(escape(e) for e in errors)
+                )
+
+            bal_map = self._wallet_balance_map(user_id)
+            html = format_logged_batch(logged, bal_map, self.currency)
+            if errors:
+                html += "\n\n<b>Skipped:</b> " + "; ".join(escape(e) for e in errors)
+            return ServiceResponse(html=html, logged_txs=logged)
+
+        if parsed.intent == "query" and parsed.query is not None:
+            return ServiceResponse(html=self.execute_query(user_id, parsed.query))
+
+        if parsed.intent == "set_balance" and parsed.balance_update is not None:
+            bu = parsed.balance_update
+            try:
+                wb = self.db.set_wallet_balance(user_id, bu.wallet, to_minor_units(bu.amount))
+            except ValueError as exc:
+                return ServiceResponse(html=f"<b>Error:</b> {escape(str(exc))}")
+            return ServiceResponse(
+                html=(
+                    f"<b>Balance updated</b>\n"
+                    f"<b>{escape(wb.display_name)}:</b> {escape(format_amount(wb.balance_minor, self.currency))}"
+                )
+            )
+
+        hint = parsed.clarification or (
+            "I didn't recognize an expense, income, transfer, debt, or query in that message. "
+            "Try <code>rickshaw 10tk</code>, <code>how much I owe money</code>, or /help."
+        )
+        return ServiceResponse(html=escape(hint))
+
+    def execute_query(self, user_id: int, query: ParsedQuery) -> str:
+        self.db.ensure_user_wallets(user_id)
+        qtype = query.query_type
+
+        if qtype == "balances":
+            wallets = self.db.get_wallet_balances(user_id)
+            if query.wallet:
+                filtered = [
+                    w
+                    for w in wallets
+                    if w.name == query.wallet or w.display_name.lower() == query.wallet
+                ]
+                if filtered:
+                    wallets = filtered
+            return format_balances_table(wallets, self.currency)
+
+        if qtype == "debts_owed_by_me":
+            rows = self.db.get_debt_summary(user_id, direction="owed_by_me", person=query.person)
+            return format_debts_table(rows, direction="owed_by_me", currency=self.currency)
+
+        if qtype == "debts_owed_to_me":
+            rows = self.db.get_debt_summary(user_id, direction="owed_to_me", person=query.person)
+            return format_debts_table(rows, direction="owed_to_me", currency=self.currency)
+
+        if qtype == "debts_all":
+            rows = self.db.get_debt_summary(user_id, direction="all", person=query.person)
+            return format_debts_table(rows, direction="all", currency=self.currency)
+
+        if qtype == "person_history":
+            txs = self.db.query_transactions(
+                user_id,
+                person=query.person,
+                limit=query.limit,
+            )
+            title = f"History — {query.person}" if query.person else "Debt History"
+            debt_rows = self.db.get_debt_summary(user_id, direction="all", person=query.person)
+            table_html = format_transactions_table(txs, title, self.currency)
+            if debt_rows:
+                table_html += "\n\n" + format_debts_table(debt_rows, direction="all", currency=self.currency)
+            return table_html
+
+        date_from, date_to, period_label = resolve_period(
+            query.period,
+            self.db.today(),
+            date_from=query.date_from,
+            date_to=query.date_to,
+        )
+
+        if qtype == "summary":
+            filter_bits = [period_label]
+            if query.category:
+                filter_bits.append(query.category)
+            if query.wallet:
+                filter_bits.append(query.wallet)
+            summary = self.db.get_period_summary(
+                user_id,
+                date_from=date_from,
+                date_to=date_to,
+                period_label=" · ".join(filter_bits),
+                category=query.category,
+                wallet_name=query.wallet,
+            )
+            return format_summary_report(summary, self.currency)
+
+        # Default: transactions table
+        txs = self.db.query_transactions(
+            user_id,
+            date_from=date_from,
+            date_to=date_to,
+            category=query.category,
+            wallet_name=query.wallet,
+            kind=query.kind,
+            person=query.person,
+            limit=query.limit,
+        )
+        title_parts = ["Transactions", period_label]
+        if query.category:
+            title_parts.append(query.category)
+        if query.wallet:
+            title_parts.append(query.wallet)
+        return format_transactions_table(txs, " · ".join(title_parts), self.currency)
+
+    # ------------------------------------------------------------------
+    # Direct command & inline-edit helpers
+    # ------------------------------------------------------------------
+    def get_balances_html(self, user_id: int) -> str:
+        return format_balances_table(self.db.get_wallet_balances(user_id), self.currency)
+
+    def get_summary_html(self, user_id: int, period_arg: Optional[str] = None) -> str:
+        mapping: dict[str, PeriodType] = {
+            "today": "today",
+            "yesterday": "yesterday",
+            "week": "this_week",
+            "this_week": "this_week",
+            "7d": "last_7_days",
+            "month": "this_month",
+            "this_month": "this_month",
+            "last_month": "last_month",
+            "year": "this_year",
+            "this_year": "this_year",
+            "all": "all",
+        }
+        period: PeriodType = mapping.get((period_arg or "month").strip().lower(), "this_month")
+        date_from, date_to, label = resolve_period(period, self.db.today())
+        summary = self.db.get_period_summary(
+            user_id,
+            date_from=date_from,
+            date_to=date_to,
+            period_label=label,
+        )
+        return format_summary_report(summary, self.currency)
+
+    def get_recent_html(self, user_id: int, limit: int = 15) -> str:
+        txs = self.db.query_transactions(user_id, limit=limit)
+        return format_transactions_table(txs, f"Recent Transactions (last {limit})", self.currency)
+
+    def get_debts_html(
+        self,
+        user_id: int,
+        direction: Literal["owed_by_me", "owed_to_me", "all"] = "all",
+    ) -> str:
+        rows = self.db.get_debt_summary(user_id, direction=direction)
+        return format_debts_table(rows, direction=direction, currency=self.currency)
+
+    def render_entry_html(self, user_id: int, tx_id: int, prefix: str = "Logged") -> Optional[str]:
+        tx = self.db.get_transaction(user_id, tx_id)
+        if tx is None:
+            return None
+        return format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix=prefix)
+
+    def undo_entry(self, user_id: int, tx_id: int) -> Optional[str]:
+        tx = self.db.soft_delete_transaction(user_id, tx_id)
+        if tx is None:
+            return None
+        return format_undone_entry(tx, self.currency)
+
+    def undo_latest(self, user_id: int) -> tuple[Optional[TransactionRecord], str]:
+        latest = self.db.get_latest_transaction(user_id)
+        if latest is None:
+            return None, "No active transactions to undo."
+        deleted = self.db.soft_delete_transaction(user_id, latest.id)
+        if deleted is None:
+            return None, "Could not undo the latest transaction."
+        return deleted, format_undone_entry(deleted, self.currency)
+
+    def restore_entry(self, user_id: int, tx_id: int) -> Optional[str]:
+        tx = self.db.restore_transaction(user_id, tx_id)
+        if tx is None:
+            return None
+        return format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Restored")
+
+    def update_entry_category(self, user_id: int, tx_id: int, category: str) -> Optional[str]:
+        tx = self.db.update_transaction(user_id, tx_id, category=category)
+        if tx is None:
+            return None
+        return format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
+
+    def update_entry_wallet(self, user_id: int, tx_id: int, wallet_name: str) -> Optional[str]:
+        tx = self.db.update_transaction(user_id, tx_id, wallet_name=wallet_name)
+        if tx is None:
+            return None
+        return format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
+
+    def set_entry_iou_only(self, user_id: int, tx_id: int) -> Optional[str]:
+        tx = self.db.update_transaction(user_id, tx_id, affects_wallet=False)
+        if tx is None:
+            return None
+        return format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
+
+    def update_entry_amount(self, user_id: int, tx_id: int, amount_text: str) -> tuple[bool, str]:
+        cleaned = amount_text.strip().lower()
+        for token in ("bdt", "taka", "tk", "৳", ","):
+            cleaned = cleaned.replace(token, "")
+        cleaned = cleaned.strip()
+        try:
+            dec = Decimal(cleaned)
+        except InvalidOperation:
+            return False, "Please send a valid positive number (e.g. <code>150</code>)."
+        if dec <= 0:
+            return False, "Amount must be greater than zero."
+        tx = self.db.update_transaction(user_id, tx_id, amount_minor=to_minor_units(dec))
+        if tx is None:
+            return False, f"Transaction #{tx_id} was not found or already undone."
+        return True, format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
