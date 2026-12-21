@@ -59,7 +59,7 @@ OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=qwen3:1.7b
 ```
 
-> **Note for Docker users:** If Ollama runs directly on your Linux homeserver host, make sure Ollama listens on the host bridge (`OLLAMA_HOST=0.0.0.0:11434`) and set `OLLAMA_BASE_URL=http://host.docker.internal:11434` (or your homeserver LAN IP) in `.env`.
+> **Note for Docker users:** `docker-compose.yml` uses `network_mode: host` so the container can reach a local Ollama server directly at `http://localhost:11434` without exposing Ollama externally. If Ollama runs on a different machine, set `OLLAMA_BASE_URL` in `.env` to that host's IP/port.
 
 ---
 
