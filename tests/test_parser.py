@@ -122,3 +122,45 @@ async def test_connection_error_raises_custom_exception() -> None:
             await parser.parse("cha 20", today=date(2026, 12, 22), wallets=["cash"])
     finally:
         await parser.aclose()
+
+
+@respx.mock
+async def test_parse_treats_default_wallet_placeholder_as_none() -> None:
+    respx.post("http://ollama.local:11434/api/chat").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "intent": "log",
+                            "entries": [
+                                {
+                                    "kind": "expense",
+                                    "amount": 200,
+                                    "category": "Food",
+                                    "description": "ordered pasta",
+                                    "wallet": "default",
+                                    "date": "2026-12-21",
+                                }
+                            ],
+                        }
+                    )
+                }
+            },
+        )
+    )
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b", num_thread=4)
+    try:
+        parsed = await parser.parse(
+            "ordered pasta yesterday cost 200 tk",
+            today=date(2026, 12, 22),
+            wallets=["cash", "bkash", "nagad", "bank"],
+        )
+    finally:
+        await parser.aclose()
+
+    assert parsed.intent == "log"
+    assert len(parsed.entries) == 1
+    assert parsed.entries[0].wallet is None
+    assert parsed.entries[0].date == "2026-12-21"

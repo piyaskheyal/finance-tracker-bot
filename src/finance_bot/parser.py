@@ -263,9 +263,32 @@ def _clean_nullable_str(raw: Any) -> Optional[str]:
     if raw is None:
         return None
     s = str(raw).strip()
-    if not s or s.lower() in {"null", "none", "n/a"}:
+    if not s or s.lower() in {"null", "none", "n/a", "unknown", "unspecified"}:
         return None
     return s
+
+
+_WALLET_PLACEHOLDERS = {
+    "null",
+    "none",
+    "n/a",
+    "default",
+    "unknown",
+    "unspecified",
+    "auto",
+    "primary",
+    "main",
+    "wallet",
+}
+
+
+def _clean_wallet_str(raw: Any) -> Optional[str]:
+    cleaned = _clean_nullable_str(raw)
+    if cleaned is None:
+        return None
+    if cleaned.lower() in _WALLET_PLACEHOLDERS:
+        return None
+    return cleaned.lower()
 
 
 def _sanitize_payload(data: dict[str, Any]) -> dict[str, Any]:
@@ -290,8 +313,8 @@ def _sanitize_payload(data: dict[str, Any]) -> dict[str, Any]:
         amount = item.get("amount")
         if amount is None:
             continue
-        wallet = _clean_nullable_str(item.get("wallet"))
-        to_wallet = _clean_nullable_str(item.get("to_wallet"))
+        wallet = _clean_wallet_str(item.get("wallet"))
+        to_wallet = _clean_wallet_str(item.get("to_wallet"))
         counterparty = _clean_nullable_str(item.get("counterparty"))
         affects_wallet = item.get("affects_wallet")
         if affects_wallet is None:
@@ -307,8 +330,8 @@ def _sanitize_payload(data: dict[str, Any]) -> dict[str, Any]:
                 "amount": amount,
                 "category": _normalize_category(item.get("category"), kind),
                 "description": str(item.get("description") or "").strip(),
-                "wallet": wallet.lower() if wallet else None,
-                "to_wallet": to_wallet.lower() if to_wallet else None,
+                "wallet": wallet,
+                "to_wallet": to_wallet,
                 "affects_wallet": affects_wallet,
                 "counterparty": counterparty,
                 "date": _sanitize_date(item.get("date")),
@@ -355,8 +378,7 @@ def _sanitize_payload(data: dict[str, Any]) -> dict[str, Any]:
         q["date_to"] = _sanitize_date(q.get("date_to"))
         raw_cat = _clean_nullable_str(q.get("category"))
         q["category"] = _normalize_category(raw_cat, "expense") if raw_cat else None
-        raw_wallet = _clean_nullable_str(q.get("wallet"))
-        q["wallet"] = raw_wallet.lower() if raw_wallet else None
+        q["wallet"] = _clean_wallet_str(q.get("wallet"))
         raw_kind = _clean_nullable_str(q.get("kind"))
         if raw_kind and raw_kind.lower() in {
             "expense",

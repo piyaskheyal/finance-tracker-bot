@@ -237,7 +237,7 @@ class FinanceDB:
 
     def _resolve_wallet_row(self, user_id: int, wallet_name: Optional[str]) -> sqlite3.Row:
         self.ensure_user_wallets(user_id)
-        if not wallet_name:
+        if not wallet_name or wallet_name.strip().lower() in {"default", "none", "null", "unknown", "unspecified"}:
             slug = self.default_wallet
         else:
             raw_slug = " ".join(wallet_name.strip().lower().split()).replace(" ", "_")
