@@ -54,6 +54,10 @@ async def test_parse_single_expense_and_category_normalization() -> None:
     sent_payload = json.loads(route.calls[0].request.content)
     assert sent_payload["model"] == "qwen3:1.7b"
     assert sent_payload["think"] is False
+    assert sent_payload["format"] == "json"
+    assert sent_payload["keep_alive"] == "15m"
+    assert sent_payload["options"]["num_predict"] == 256
+    assert sent_payload["options"]["num_ctx"] == 2048
     assert parsed.intent == "log"
     assert len(parsed.entries) == 1
     assert parsed.entries[0].amount == Decimal("10")

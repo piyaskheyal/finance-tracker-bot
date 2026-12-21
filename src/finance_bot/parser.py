@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from datetime import date, timedelta
 from typing import Any, Optional
 
@@ -201,60 +202,34 @@ def build_system_prompt(
     expense_cats = ", ".join(EXPENSE_CATEGORIES)
     income_cats = ", ".join(INCOME_CATEGORIES)
 
-    return f"""You are a strict JSON parser for a personal finance tracker in Bangladesh ({default_currency}).
-Never do arithmetic or totals. Only extract structured fields into JSON matching the schema.
+    return f"""Return ONLY a compact JSON object for a personal finance tracker ({default_currency}). Never do math.
 
-Today: {today.isoformat()} ({today.strftime('%A')})
-Yesterday: {yesterday.isoformat()}
+Today: {today.isoformat()} ({today.strftime('%A')}) | Yesterday: {yesterday.isoformat()}
 Wallets: {wallet_list} (default: {default_wallet})
 Expense categories: {expense_cats}
 Income categories: {income_cats}
 
-Rules:
-1. "tk", "taka", "bdt", "৳", or a bare number (e.g. "rickshaw 10") is an amount in {default_currency}.
-2. Default intent for spending/income/transfer/debt notes is "log". One message can contain multiple entries.
-3. If wallet is not mentioned, set wallet to null (the app uses "{default_wallet}").
-4. Kinds:
-   - expense: money spent (rickshaw, food order, cha, bazar, bill, rent, etc.)
-   - income: money earned/received (salary, freelance, gift, refund)
-   - transfer: moving money between own wallets (e.g. "moved 2000 from bank to bkash" -> wallet="bank", to_wallet="bkash", category="Transfer")
-   - borrow: I owe someone money. Set counterparty to person's name. If I actually received cash/money into a wallet ("borrowed 500 from Rahim"), affects_wallet=true. If it's just an IOU ("owe Rahim 500 for dinner"), affects_wallet=false.
-   - lend: Someone owes me money ("lent 1000 to Karim via bkash" -> counterparty="Karim", wallet="bkash", affects_wallet=true).
-   - repay: I paid back someone I owed ("paid Rahim 300 back" -> counterparty="Rahim", affects_wallet=true).
-   - collect: Someone paid me back ("Karim returned 500" -> counterparty="Karim", affects_wallet=true).
-5. Queries (intent="query"):
-   - "how much do I owe" / "who do I owe money" -> query_type="debts_owed_by_me", period="all"
-   - "who owes me" -> query_type="debts_owed_to_me", period="all"
-   - "all debts" / "debt list" -> query_type="debts_all", period="all"
-   - "balances" / "how much in bkash" -> query_type="balances"
-   - "how much did I spend today/this month" / "summary" -> query_type="summary"
-   - "show food expenses" / "recent transactions" / "give me table" -> query_type="transactions"
-   - "transactions with Rahim" -> query_type="person_history", person="Rahim", period="all"
-6. Setting balance (intent="set_balance"):
-   - "set cash balance 5000" / "bkash balance is 1200" -> balance_update={{"wallet":"bkash","amount":1200}}
-7. Only set "date" (YYYY-MM-DD) if user specifies a date (like "yesterday" -> "{yesterday.isoformat()}"); otherwise null.
+Intents:
+1. "log": entries=[{{"kind","amount","category","description","wallet","to_wallet","affects_wallet","counterparty","date"}}]
+   - Kinds: expense, income, transfer (wallet -> to_wallet), borrow (I owe counterparty; affects_wallet=false for IOU like "owe Rahim 500", true if cash received), lend (counterparty owes me), repay (I pay back counterparty), collect (counterparty pays me back).
+   - "tk", "taka", "bdt", "৳", or bare numbers are amounts in {default_currency}. Omit wallet if not mentioned.
+   - Only include "date" (YYYY-MM-DD) if user specifies a date (e.g. "yesterday" -> "{yesterday.isoformat()}").
+2. "query": query={{"query_type","period","category","wallet","kind","person","limit"}}
+   - query_type: balances ("how much money do I/we have", "wallet balances"), debts_owed_by_me ("how much I owe", "who do I owe"), debts_owed_to_me ("who owes me"), debts_all ("all debts"), summary ("how much did I spend", "summary"), transactions ("show food expenses", "recent table"), person_history ("Rahim history").
+   - period: today, yesterday, this_week, last_7_days, this_month, last_month, this_year, all.
+3. "set_balance": balance_update={{"wallet","amount"}}
+4. "unknown": clarification="short hint"
 
 Examples:
-User: "rickshaw 10tk"
-JSON: {{"intent":"log","entries":[{{"kind":"expense","amount":10,"category":"Transport","description":"rickshaw","wallet":null,"to_wallet":null,"affects_wallet":true,"counterparty":null,"date":null}}],"query":null,"balance_update":null,"clarification":null}}
-
-User: "Food order 100tk bkash"
-JSON: {{"intent":"log","entries":[{{"kind":"expense","amount":100,"category":"Food","description":"Food order","wallet":"bkash","to_wallet":null,"affects_wallet":true,"counterparty":null,"date":null}}],"query":null,"balance_update":null,"clarification":null}}
-
-User: "cha 20 and rickshaw 30"
-JSON: {{"intent":"log","entries":[{{"kind":"expense","amount":20,"category":"Food","description":"cha","wallet":null,"to_wallet":null,"affects_wallet":true,"counterparty":null,"date":null}},{{"kind":"expense","amount":30,"category":"Transport","description":"rickshaw","wallet":null,"to_wallet":null,"affects_wallet":true,"counterparty":null,"date":null}}],"query":null,"balance_update":null,"clarification":null}}
-
-User: "moved 2000 from bank to nagad"
-JSON: {{"intent":"log","entries":[{{"kind":"transfer","amount":2000,"category":"Transfer","description":"bank to nagad","wallet":"bank","to_wallet":"nagad","affects_wallet":true,"counterparty":null,"date":null}}],"query":null,"balance_update":null,"clarification":null}}
-
-User: "owe Rahim 500 for dinner"
-JSON: {{"intent":"log","entries":[{{"kind":"borrow","amount":500,"category":"Debt","description":"dinner","wallet":null,"to_wallet":null,"affects_wallet":false,"counterparty":"Rahim","date":null}}],"query":null,"balance_update":null,"clarification":null}}
-
-User: "how much I owe money"
-JSON: {{"intent":"query","entries":[],"query":{{"query_type":"debts_owed_by_me","period":"all","date_from":null,"date_to":null,"category":null,"wallet":null,"kind":null,"person":null,"limit":20}},"balance_update":null,"clarification":null}}
-
-User: "show food expenses this week"
-JSON: {{"intent":"query","entries":[],"query":{{"query_type":"transactions","period":"this_week","date_from":null,"date_to":null,"category":"Food","wallet":null,"kind":"expense","person":null,"limit":20}},"balance_update":null,"clarification":null}}
+"rickshaw 10tk" -> {{"intent":"log","entries":[{{"kind":"expense","amount":10,"category":"Transport","description":"rickshaw"}}]}}
+"Food order 100tk bkash" -> {{"intent":"log","entries":[{{"kind":"expense","amount":100,"category":"Food","description":"Food order","wallet":"bkash"}}]}}
+"bus 100 and coffee 80" -> {{"intent":"log","entries":[{{"kind":"expense","amount":100,"category":"Transport","description":"bus"}},{{"kind":"expense","amount":80,"category":"Food","description":"coffee"}}]}}
+"moved 2000 from bank to nagad" -> {{"intent":"log","entries":[{{"kind":"transfer","amount":2000,"category":"Transfer","description":"bank to nagad","wallet":"bank","to_wallet":"nagad"}}]}}
+"owe Rahim 500 for dinner" -> {{"intent":"log","entries":[{{"kind":"borrow","amount":500,"category":"Debt","description":"dinner","counterparty":"Rahim","affects_wallet":false}}]}}
+"how much money do we have" -> {{"intent":"query","query":{{"query_type":"balances"}}}}
+"how much I owe money" -> {{"intent":"query","query":{{"query_type":"debts_owed_by_me","period":"all"}}}}
+"show food expenses this week" -> {{"intent":"query","query":{{"query_type":"transactions","period":"this_week","category":"Food","kind":"expense"}}}}
+"set cash balance 5000" -> {{"intent":"set_balance","balance_update":{{"wallet":"cash","amount":5000}}}}
 """
 
 
@@ -524,10 +499,12 @@ class OllamaParser:
         payload: dict[str, Any] = {
             "model": self.model,
             "stream": False,
-            "format": OLLAMA_RESPONSE_SCHEMA,
+            "format": "json",
+            "keep_alive": "15m",
             "options": {
                 "temperature": 0.0,
-                "num_ctx": 4096,
+                "num_ctx": 2048,
+                "num_predict": 256,
             },
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -537,6 +514,7 @@ class OllamaParser:
         if self.disable_thinking:
             payload["think"] = False
 
+        started = time.monotonic()
         try:
             resp = await self._client.post("/api/chat", json=payload)
             # Older Ollama versions may reject the `think` parameter with HTTP 400.
@@ -546,9 +524,15 @@ class OllamaParser:
                 resp = await self._client.post("/api/chat", json=payload)
             resp.raise_for_status()
         except httpx.HTTPError as exc:
+            elapsed = time.monotonic() - started
+            detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            logger.error("Ollama request failed after %.1fs: %s", elapsed, detail)
             raise OllamaConnectionError(
-                f"Failed to contact Ollama ({self.base_url}) with model '{self.model}': {exc}"
+                f"Failed to contact Ollama ({self.base_url}) with model '{self.model}' ({detail} after {elapsed:.1f}s)"
             ) from exc
+
+        elapsed = time.monotonic() - started
+        logger.info("Ollama parsed message in %.2fs", elapsed)
 
         body = resp.json()
         content = ""

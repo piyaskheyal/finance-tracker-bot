@@ -17,6 +17,9 @@ def main() -> None:
         level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    # Prevent httpx from spamming polling logs and exposing the Telegram bot token URL
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     logger = logging.getLogger(__name__)
 
     if not settings.telegram_bot_token:
