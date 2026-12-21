@@ -440,8 +440,9 @@ class OllamaParser:
         *,
         base_url: str,
         model: str = "qwen3:1.7b",
-        timeout_seconds: float = 45.0,
+        timeout_seconds: float = 60.0,
         disable_thinking: bool = True,
+        num_thread: Optional[int] = None,
         default_wallet: str = "cash",
         default_currency: str = "BDT",
         client: Optional[httpx.AsyncClient] = None,
@@ -450,6 +451,7 @@ class OllamaParser:
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.disable_thinking = disable_thinking
+        self.num_thread = num_thread
         self.default_wallet = default_wallet
         self.default_currency = default_currency
         self._external_client = client is not None
@@ -496,16 +498,20 @@ class OllamaParser:
             default_wallet=self.default_wallet,
             default_currency=self.default_currency,
         )
+        options: dict[str, Any] = {
+            "temperature": 0.0,
+            "num_ctx": 2048,
+            "num_predict": 256,
+        }
+        if self.num_thread and self.num_thread > 0:
+            options["num_thread"] = self.num_thread
+
         payload: dict[str, Any] = {
             "model": self.model,
             "stream": False,
             "format": "json",
             "keep_alive": "15m",
-            "options": {
-                "temperature": 0.0,
-                "num_ctx": 2048,
-                "num_predict": 256,
-            },
+            "options": options,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": text.strip()},
@@ -531,10 +537,15 @@ class OllamaParser:
                 f"Failed to contact Ollama ({self.base_url}) with model '{self.model}' ({detail} after {elapsed:.1f}s)"
             ) from exc
 
-        elapsed = time.monotonic() - started
-        logger.info("Ollama parsed message in %.2fs", elapsed)
-
         body = resp.json()
+        elapsed = time.monotonic() - started
+        logger.info(
+            "Ollama parsed in %.2fs (prompt_tokens=%s, eval_tokens=%s, num_thread=%s)",
+            elapsed,
+            body.get("prompt_eval_count", "?"),
+            body.get("eval_count", "?"),
+            self.num_thread,
+        )
         content = ""
         if isinstance(body.get("message"), dict):
             content = str(body["message"].get("content") or "")

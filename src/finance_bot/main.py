@@ -42,6 +42,7 @@ def main() -> None:
         model=settings.ollama_model,
         timeout_seconds=settings.ollama_timeout_seconds,
         disable_thinking=settings.ollama_disable_thinking,
+        num_thread=settings.ollama_num_thread,
         default_wallet=settings.default_wallet,
         default_currency=settings.default_currency,
     )
@@ -50,9 +51,11 @@ def main() -> None:
     app = bot.build_application()
 
     logger.info(
-        "Starting Finance Tracker Bot (model=%s, ollama=%s, db=%s)",
+        "Starting Finance Tracker Bot (model=%s, ollama=%s, num_thread=%s, timeout=%.0fs, db=%s)",
         settings.ollama_model,
         settings.ollama_base_url,
+        settings.ollama_num_thread,
+        settings.ollama_timeout_seconds,
         settings.db_path,
     )
     app.run_polling(drop_pending_updates=False)

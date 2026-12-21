@@ -27,6 +27,20 @@ def _parse_user_ids(raw: str | None) -> frozenset[int]:
     return frozenset(ids)
 
 
+def _detect_cpu_threads() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:
+        return max(1, os.cpu_count() or 4)
+
+
+def _parse_optional_int(raw: str | None) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    val = int(raw.strip())
+    return val if val > 0 else None
+
+
 @dataclass(frozen=True)
 class Settings:
     telegram_bot_token: str
@@ -34,8 +48,9 @@ class Settings:
     allow_all_users: bool = False
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen3:1.7b"
-    ollama_timeout_seconds: float = 45.0
+    ollama_timeout_seconds: float = 60.0
     ollama_disable_thinking: bool = True
+    ollama_num_thread: int = field(default_factory=_detect_cpu_threads)
     db_path: Path = Path("data/finance.db")
     default_currency: str = "BDT"
     default_wallet: str = "cash"
@@ -58,8 +73,9 @@ class Settings:
         allow_all = _parse_bool(os.getenv("ALLOW_ALL_USERS"), default=False)
         ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip().rstrip("/")
         ollama_model = os.getenv("OLLAMA_MODEL", "qwen3:1.7b").strip()
-        ollama_timeout = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "45"))
+        ollama_timeout = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
         disable_thinking = _parse_bool(os.getenv("OLLAMA_DISABLE_THINKING"), default=True)
+        num_thread = _parse_optional_int(os.getenv("OLLAMA_NUM_THREAD")) or _detect_cpu_threads()
         db_path = Path(os.getenv("DB_PATH", "./data/finance.db")).expanduser()
         currency = os.getenv("DEFAULT_CURRENCY", "BDT").strip().upper()
         default_wallet = os.getenv("DEFAULT_WALLET", "cash").strip().lower()
@@ -77,6 +93,7 @@ class Settings:
             ollama_model=ollama_model,
             ollama_timeout_seconds=ollama_timeout,
             ollama_disable_thinking=disable_thinking,
+            ollama_num_thread=num_thread,
             db_path=db_path,
             default_currency=currency,
             default_wallet=default_wallet,

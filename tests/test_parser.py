@@ -44,7 +44,7 @@ async def test_parse_single_expense_and_category_normalization() -> None:
         return_value=httpx.Response(200, json=mock_reply)
     )
 
-    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b")
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b", num_thread=4)
     try:
         parsed = await parser.parse("rickshaw 10tk", today=date(2026, 12, 22), wallets=["cash", "bkash"])
     finally:
@@ -58,6 +58,7 @@ async def test_parse_single_expense_and_category_normalization() -> None:
     assert sent_payload["keep_alive"] == "15m"
     assert sent_payload["options"]["num_predict"] == 256
     assert sent_payload["options"]["num_ctx"] == 2048
+    assert sent_payload["options"]["num_thread"] == 4
     assert parsed.intent == "log"
     assert len(parsed.entries) == 1
     assert parsed.entries[0].amount == Decimal("10")
