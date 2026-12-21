@@ -27,6 +27,9 @@ A self-hosted, natural-language personal finance tracker you chat with over Tele
   - `summary this week` → Income/expense/net + category breakdown with `%`
 - **Auto-save + quick Undo / Edit inline buttons:**
   - Every logged message replies immediately with the parsed card and inline buttons: **Edit Category**, **Edit Wallet**, **Edit Amount**, and **Undo** (with **Restore**).
+- **Automated backups & daily check-in reminders:**
+  - Hot SQLite backups via `sqlite3.Connection.backup()` saved to `./data/backups/` (keeping the last 14 copies) and sent directly to your Telegram chat daily at **11:30 PM** (`Asia/Dhaka`) or anytime with `/backup`.
+  - Daily **11:00 PM** (`Asia/Dhaka`) reminder with today's recap, customizable anytime via `/reminder [HH:MM|on|off|test]`.
 - **Private by default:** Locked to `ALLOWED_USER_IDS`.
 
 ---
@@ -132,7 +135,21 @@ sudo systemctl enable --now finance-bot
 | `/setbalance <wallet> <amount>` | Set a wallet's current balance (e.g. `/setbalance cash 5000`) |
 | `/addwallet <name>` | Add a custom wallet (e.g. `/addwallet Rocket`) |
 | `/undo` | Undo your most recent transaction |
-| `/status` | Check SQLite stats and live Ollama/`qwen3:1.7b` connectivity |
+| `/backup` | Take a hot SQLite backup now and send the `.db` file to Telegram |
+| `/reminder [HH:MM\|on\|off\|test]` | View, pause/resume, test, or change the daily check-in time (e.g. `/reminder 23:00` or `/reminder 11pm`) |
+| `/status` | Check SQLite stats, reminder/backup schedules, and live Ollama/`qwen3:1.7b` connectivity |
+
+---
+
+## Restoring a Backup
+
+To restore any backup (from `./data/backups/` or downloaded from Telegram):
+```bash
+docker compose down
+rm -f data/finance.db-wal data/finance.db-shm
+cp data/backups/finance_YYYY-MM-DD_233000_auto.db data/finance.db
+docker compose up -d
+```
 
 ---
 

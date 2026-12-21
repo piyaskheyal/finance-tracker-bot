@@ -505,10 +505,39 @@ def format_help_text(default_currency: str = "BDT", default_wallet: str = "Cash"
         "/setbalance &lt;wallet&gt; &lt;amount&gt; — Set wallet balance\n"
         "/addwallet &lt;name&gt; — Add a new wallet\n"
         "/undo — Undo your last entry\n"
-        "/status — Check DB &amp; Ollama model health"
+        "/backup — Save &amp; download a SQLite DB backup\n"
+        "/reminder [HH:MM|on|off|test] — Daily reminder settings\n"
+        "/status — Check DB, Ollama, reminder &amp; backup health"
     )
     return (
         f"<b>Finance Tracker Bot</b> ({escape(default_currency)}, default wallet: {escape(default_wallet)})\n\n"
         f"{escape(examples)}\n\n"
         f"<b>Quick Commands</b>\n{cmds}"
     )
+
+
+def format_daily_reminder(
+    summary: PeriodSummary,
+    *,
+    currency: str = "BDT",
+    reminder_time: str = "23:00",
+) -> str:
+    """Format the daily check-in reminder with today's deterministic recap."""
+    header = f"<b>Daily Finance Check-in ({escape(reminder_time)})</b>"
+    if summary.transaction_count == 0:
+        return (
+            f"{header}\n"
+            "No expenses or income logged today yet.\n\n"
+            "<i>Reply naturally to log anything from today (e.g. <code>rickshaw 20tk</code>, <code>lunch 150 bkash</code>).</i>"
+        )
+
+    parts = [
+        header,
+        f"Today so far ({summary.transaction_count} {'entry' if summary.transaction_count == 1 else 'entries'}):",
+    ]
+    if summary.total_expense_minor > 0:
+        parts.append(f"• <b>Spent:</b> {escape(format_amount(summary.total_expense_minor, currency))}")
+    if summary.total_income_minor > 0:
+        parts.append(f"• <b>Income:</b> {escape(format_amount(summary.total_income_minor, currency))}")
+    parts.append("\n<i>Did you miss any expense, income, or debt today? Just send it naturally.</i>")
+    return "\n".join(parts)

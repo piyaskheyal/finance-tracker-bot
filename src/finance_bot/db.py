@@ -6,7 +6,7 @@ import sqlite3
 import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Iterable, Literal, Optional
 from zoneinfo import ZoneInfo
 
 from .models import (
@@ -120,6 +120,14 @@ CREATE INDEX IF NOT EXISTS idx_tx_user_kind
     ON transactions(user_id, kind);
 CREATE INDEX IF NOT EXISTS idx_tx_user_counterparty
     ON transactions(user_id, lower(counterparty));
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    reminder_enabled INTEGER,
+    reminder_time TEXT,
+    updated_at TEXT NOT NULL
+);
 """
 
 _TX_SELECT = """
@@ -784,3 +792,168 @@ class FinanceDB:
             "deleted_transactions": tx_deleted,
             "wallets": wallet_count,
         }
+
+    # ------------------------------------------------------------------
+    # User preferences (reminder schedule & chat targets)
+    # ------------------------------------------------------------------
+    def touch_user_chat(self, user_id: int, chat_id: int) -> None:
+        """Record the user's Telegram chat_id for proactive reminders and backups."""
+        now = self._now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO user_preferences (user_id, chat_id, reminder_enabled, reminder_time, updated_at)
+                VALUES (?, ?, NULL, NULL, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    chat_id = excluded.chat_id,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, chat_id, now),
+            )
+            self._conn.commit()
+
+    def get_reminder_settings(
+        self,
+        user_id: int,
+        *,
+        default_enabled: bool = True,
+        default_time: str = "23:00",
+    ) -> tuple[bool, str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT reminder_enabled, reminder_time FROM user_preferences WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return default_enabled, default_time
+        enabled = default_enabled if row["reminder_enabled"] is None else bool(row["reminder_enabled"])
+        rem_time = str(row["reminder_time"]) if row["reminder_time"] else default_time
+        return enabled, rem_time
+
+    def set_reminder_settings(
+        self,
+        user_id: int,
+        chat_id: int,
+        *,
+        enabled: Optional[bool] = None,
+        reminder_time: Optional[str] = None,
+        default_enabled: bool = True,
+        default_time: str = "23:00",
+    ) -> tuple[bool, str]:
+        now = self._now_iso()
+        with self._lock:
+            cur_enabled, cur_time = self.get_reminder_settings(
+                user_id, default_enabled=default_enabled, default_time=default_time
+            )
+            new_enabled = cur_enabled if enabled is None else enabled
+            new_time = cur_time if reminder_time is None else reminder_time
+            self._conn.execute(
+                """
+                INSERT INTO user_preferences (user_id, chat_id, reminder_enabled, reminder_time, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    chat_id = excluded.chat_id,
+                    reminder_enabled = excluded.reminder_enabled,
+                    reminder_time = excluded.reminder_time,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, chat_id, 1 if new_enabled else 0, new_time, now),
+            )
+            self._conn.commit()
+        return new_enabled, new_time
+
+    def list_reminder_targets(
+        self,
+        *,
+        fallback_user_ids: Iterable[int],
+        default_enabled: bool = True,
+        default_time: str = "23:00",
+    ) -> list[tuple[int, int, bool, str]]:
+        """Return [(user_id, chat_id, enabled, hhmm), ...] merging DB prefs with ALLOWED_USER_IDS."""
+        targets: dict[int, tuple[int, int, bool, str]] = {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT user_id, chat_id, reminder_enabled, reminder_time FROM user_preferences"
+            ).fetchall()
+        for r in rows:
+            uid = int(r["user_id"])
+            cid = int(r["chat_id"])
+            enabled = default_enabled if r["reminder_enabled"] is None else bool(r["reminder_enabled"])
+            rem_time = str(r["reminder_time"]) if r["reminder_time"] else default_time
+            targets[uid] = (uid, cid, enabled, rem_time)
+
+        for uid in fallback_user_ids:
+            if uid not in targets:
+                # For private 1:1 Telegram DMs, chat_id == user_id
+                targets[uid] = (uid, uid, default_enabled, default_time)
+
+        return list(targets.values())
+
+    def list_backup_chat_ids(self, *, fallback_user_ids: Iterable[int]) -> list[int]:
+        """Return distinct chat IDs that should receive automated Telegram database backups."""
+        chat_ids: list[int] = []
+        seen: set[int] = set()
+        with self._lock:
+            rows = self._conn.execute("SELECT user_id, chat_id FROM user_preferences ORDER BY user_id ASC").fetchall()
+        for r in rows:
+            cid = int(r["chat_id"])
+            if cid not in seen:
+                seen.add(cid)
+                chat_ids.append(cid)
+        for uid in sorted(fallback_user_ids):
+            if uid not in seen:
+                seen.add(uid)
+                chat_ids.append(uid)
+        return chat_ids
+
+    # ------------------------------------------------------------------
+    # Hot online SQLite backup + rotation
+    # ------------------------------------------------------------------
+    def list_backups(self, backup_dir: str | Path) -> list[Path]:
+        bdir = Path(backup_dir)
+        if not bdir.exists():
+            return []
+        files = [p for p in bdir.glob("finance_*.db") if p.is_file()]
+        files.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+        return files
+
+    def create_backup(
+        self,
+        backup_dir: str | Path,
+        *,
+        keep_count: int = 14,
+        tag: str = "",
+    ) -> Path:
+        """Create a consistent hot SQLite backup using sqlite3.Connection.backup() and rotate old copies."""
+        bdir = Path(backup_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
+
+        stamp = datetime.now(self.tzinfo).strftime("%Y-%m-%d_%H%M%S")
+        suffix = f"_{tag}" if tag else ""
+        dest = bdir / f"finance_{stamp}{suffix}.db"
+        # Avoid filename collision if two backups happen within the same second
+        counter = 1
+        while dest.exists():
+            dest = bdir / f"finance_{stamp}{suffix}_{counter}.db"
+            counter += 1
+
+        tmp_dest = dest.with_suffix(".db.tmp")
+        with self._lock:
+            dst_conn = sqlite3.connect(str(tmp_dest))
+            try:
+                self._conn.backup(dst_conn)
+                dst_conn.commit()
+            finally:
+                dst_conn.close()
+            tmp_dest.replace(dest)
+
+        # Rotate old backup files beyond keep_count
+        if keep_count > 0:
+            existing = self.list_backups(bdir)
+            for old_file in existing[keep_count:]:
+                try:
+                    old_file.unlink()
+                except OSError:
+                    pass
+
+        return dest

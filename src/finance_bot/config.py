@@ -3,11 +3,47 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
+
+_TIME_24_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+_TIME_12_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$", re.IGNORECASE)
+
+
+def parse_hhmm(raw: str) -> tuple[int, int]:
+    """Parse '23:00', '9:30', '11pm', or '11:30 pm' into (hour_24, minute)."""
+    s = raw.strip()
+    m24 = _TIME_24_RE.match(s)
+    if m24:
+        hour, minute = int(m24.group(1)), int(m24.group(2))
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute
+        raise ValueError(f"Invalid 24-hour time '{raw}'. Use HH:MM (00:00–23:59).")
+
+    m12 = _TIME_12_RE.match(s)
+    if m12:
+        hour = int(m12.group(1))
+        minute = int(m12.group(2) or "0")
+        meridiem = m12.group(3).lower()
+        if not (1 <= hour <= 12 and 0 <= minute <= 59):
+            raise ValueError(f"Invalid 12-hour time '{raw}'.")
+        if meridiem == "am":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+        return hour, minute
+
+    raise ValueError(f"Invalid time '{raw}'. Use HH:MM (e.g. 23:00) or 11pm.")
+
+
+def normalize_hhmm(raw: str) -> str:
+    """Return canonical zero-padded 24-hour 'HH:MM' string."""
+    hour, minute = parse_hhmm(raw)
+    return f"{hour:02d}:{minute:02d}"
 
 
 def _parse_bool(value: str | None, default: bool) -> bool:
@@ -52,6 +88,13 @@ class Settings:
     ollama_disable_thinking: bool = True
     ollama_num_thread: int = field(default_factory=_detect_cpu_threads)
     db_path: Path = Path("data/finance.db")
+    backup_dir: Path = Path("data/backups")
+    backup_enabled: bool = True
+    backup_time: str = "23:30"
+    backup_keep_count: int = 14
+    backup_send_telegram: bool = True
+    reminder_enabled: bool = True
+    reminder_time: str = "23:00"
     default_currency: str = "BDT"
     default_wallet: str = "cash"
     timezone: str = "Asia/Dhaka"
@@ -77,6 +120,14 @@ class Settings:
         disable_thinking = _parse_bool(os.getenv("OLLAMA_DISABLE_THINKING"), default=True)
         num_thread = _parse_optional_int(os.getenv("OLLAMA_NUM_THREAD")) or _detect_cpu_threads()
         db_path = Path(os.getenv("DB_PATH", "./data/finance.db")).expanduser()
+        raw_backup_dir = os.getenv("BACKUP_DIR", "").strip()
+        backup_dir = Path(raw_backup_dir).expanduser() if raw_backup_dir else (db_path.parent / "backups")
+        backup_enabled = _parse_bool(os.getenv("BACKUP_ENABLED"), default=True)
+        backup_time = normalize_hhmm(os.getenv("BACKUP_TIME", "23:30"))
+        backup_keep_count = max(1, int(os.getenv("BACKUP_KEEP_COUNT", "14")))
+        backup_send_telegram = _parse_bool(os.getenv("BACKUP_SEND_TELEGRAM"), default=True)
+        reminder_enabled = _parse_bool(os.getenv("REMINDER_ENABLED"), default=True)
+        reminder_time = normalize_hhmm(os.getenv("REMINDER_TIME", "23:00"))
         currency = os.getenv("DEFAULT_CURRENCY", "BDT").strip().upper()
         default_wallet = os.getenv("DEFAULT_WALLET", "cash").strip().lower()
         timezone = os.getenv("TIMEZONE", "Asia/Dhaka").strip()
@@ -95,6 +146,13 @@ class Settings:
             ollama_disable_thinking=disable_thinking,
             ollama_num_thread=num_thread,
             db_path=db_path,
+            backup_dir=backup_dir,
+            backup_enabled=backup_enabled,
+            backup_time=backup_time,
+            backup_keep_count=backup_keep_count,
+            backup_send_telegram=backup_send_telegram,
+            reminder_enabled=reminder_enabled,
+            reminder_time=reminder_time,
             default_currency=currency,
             default_wallet=default_wallet,
             timezone=timezone,

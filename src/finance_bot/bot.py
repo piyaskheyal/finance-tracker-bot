@@ -19,11 +19,12 @@ from telegram.ext import (
     filters,
 )
 
-from .config import Settings
+from .config import Settings, normalize_hhmm
 from .db import FinanceDB
 from .formatter import format_amount, format_help_text, split_telegram_html
 from .models import EXPENSE_CATEGORIES, INCOME_CATEGORIES, TransactionRecord, to_minor_units
 from .parser import OllamaParser
+from .scheduler import DailyScheduler, create_and_send_backup
 from .service import FinanceService
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,7 @@ class FinanceTelegramBot:
         self.db = db
         self.parser = parser
         self.service = FinanceService(db, parser)
+        self._scheduler: Optional[DailyScheduler] = None
         # Tracks pending amount edits: user_id -> (tx_id, chat_id, message_id)
         self._pending_amount_edits: dict[int, tuple[int, int, int]] = {}
 
@@ -99,9 +101,10 @@ class FinanceTelegramBot:
         user = update.effective_user
         if user is None:
             return False
-        if self.settings.allow_all_users:
-            return True
-        if user.id in self.settings.allowed_user_ids:
+        allowed = self.settings.allow_all_users or (user.id in self.settings.allowed_user_ids)
+        if allowed:
+            if update.effective_chat is not None:
+                self.db.touch_user_chat(user.id, update.effective_chat.id)
             return True
         logger.warning("Blocked unauthorized Telegram user_id=%s username=%s", user.id, user.username)
         return False
@@ -253,18 +256,132 @@ class FinanceTelegramBot:
             await self._reject_unauthorized(update)
             return
         assert update.effective_user is not None
-        stats = self.db.get_stats(update.effective_user.id)
+        uid = update.effective_user.id
+        stats = self.db.get_stats(uid)
         ok, ollama_msg = await self.parser.check_health()
         status_icon = "OK" if ok else "ISSUE"
+        rem_enabled, rem_time = self.db.get_reminder_settings(
+            uid,
+            default_enabled=self.settings.reminder_enabled,
+            default_time=self.settings.reminder_time,
+        )
+        rem_label = f"ON ({rem_time} {self.settings.timezone})" if rem_enabled else f"OFF (saved time: {rem_time})"
+        backup_count = len(self.db.list_backups(self.settings.backup_dir))
+        backup_label = (
+            f"Daily {self.settings.backup_time} {self.settings.timezone}"
+            if self.settings.backup_enabled
+            else "Manual only"
+        )
         html = (
             "<b>Bot Status</b>\n"
             f"<b>Ollama ({status_icon}):</b> {escape(ollama_msg)}\n"
             f"<b>Model:</b> <code>{escape(self.settings.ollama_model)}</code>\n"
             f"<b>DB Path:</b> <code>{escape(str(self.settings.db_path))}</code>\n"
             f"<b>Active Entries:</b> {stats['active_transactions']} (Undone: {stats['deleted_transactions']})\n"
-            f"<b>Wallets:</b> {stats['wallets']}"
+            f"<b>Wallets:</b> {stats['wallets']}\n"
+            f"<b>Daily Reminder:</b> {escape(rem_label)}\n"
+            f"<b>Backups:</b> {escape(backup_label)} ({backup_count}/{self.settings.backup_keep_count} local copies)"
         )
         await self._send_html(update, html)
+
+    async def cmd_backup(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            await self._reject_unauthorized(update)
+            return
+        assert update.effective_chat is not None
+        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_DOCUMENT)
+        try:
+            await create_and_send_backup(
+                bot=context.bot,
+                db=self.db,
+                settings=self.settings,
+                chat_ids=[update.effective_chat.id],
+                tag="manual",
+                send_to_telegram=True,
+            )
+        except Exception as exc:
+            logger.exception("Manual backup failed")
+            await self._send_html(update, f"<b>Backup failed:</b> {escape(str(exc))}")
+
+    async def cmd_reminder(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            await self._reject_unauthorized(update)
+            return
+        assert update.effective_user is not None
+        assert update.effective_chat is not None
+        uid = update.effective_user.id
+        cid = update.effective_chat.id
+
+        if not context.args:
+            enabled, rem_time = self.db.get_reminder_settings(
+                uid,
+                default_enabled=self.settings.reminder_enabled,
+                default_time=self.settings.reminder_time,
+            )
+            state = "ON" if enabled else "OFF"
+            await self._send_html(
+                update,
+                f"<b>Daily Reminder:</b> {state} at <b>{escape(rem_time)}</b> ({escape(self.settings.timezone)})\n\n"
+                "Commands:\n"
+                "• <code>/reminder 23:00</code> or <code>/reminder 11pm</code> — Change time\n"
+                "• <code>/reminder off</code> / <code>/reminder on</code> — Pause or resume\n"
+                "• <code>/reminder test</code> — Send a preview right now",
+            )
+            return
+
+        arg = " ".join(context.args).strip().lower()
+        if arg == "test":
+            _, rem_time = self.db.get_reminder_settings(
+                uid,
+                default_enabled=self.settings.reminder_enabled,
+                default_time=self.settings.reminder_time,
+            )
+            await self._send_html(update, self.service.get_daily_reminder_html(uid, reminder_time=rem_time))
+            return
+
+        if arg in {"off", "disable", "pause", "stop"}:
+            _, rem_time = self.db.set_reminder_settings(
+                uid,
+                cid,
+                enabled=False,
+                default_enabled=self.settings.reminder_enabled,
+                default_time=self.settings.reminder_time,
+            )
+            await self._send_html(update, f"Daily reminder paused (saved time: <b>{escape(rem_time)}</b>). Use <code>/reminder on</code> to resume.")
+            return
+
+        if arg in {"on", "enable", "resume", "start"}:
+            _, rem_time = self.db.set_reminder_settings(
+                uid,
+                cid,
+                enabled=True,
+                default_enabled=self.settings.reminder_enabled,
+                default_time=self.settings.reminder_time,
+            )
+            await self._send_html(
+                update,
+                f"Daily reminder enabled for <b>{escape(rem_time)}</b> ({escape(self.settings.timezone)}).",
+            )
+            return
+
+        try:
+            new_time = normalize_hhmm(arg)
+        except ValueError as exc:
+            await self._send_html(update, f"<b>Error:</b> {escape(str(exc))}")
+            return
+
+        self.db.set_reminder_settings(
+            uid,
+            cid,
+            enabled=True,
+            reminder_time=new_time,
+            default_enabled=self.settings.reminder_enabled,
+            default_time=self.settings.reminder_time,
+        )
+        await self._send_html(
+            update,
+            f"Daily reminder set to <b>{escape(new_time)}</b> ({escape(self.settings.timezone)}).",
+        )
 
     # ------------------------------------------------------------------
     # Natural-language message handler
@@ -484,6 +601,8 @@ class FinanceTelegramBot:
                 BotCommand("setbalance", "Set a wallet's balance"),
                 BotCommand("addwallet", "Add a new wallet"),
                 BotCommand("undo", "Undo last logged entry"),
+                BotCommand("backup", "Backup database & send .db file"),
+                BotCommand("reminder", "Configure daily 11 PM reminder"),
                 BotCommand("status", "Check DB & Ollama health"),
                 BotCommand("help", "Show usage examples"),
             ]
@@ -493,8 +612,17 @@ class FinanceTelegramBot:
                 logger.info(msg)
             else:
                 logger.warning(msg)
+            self._scheduler = DailyScheduler(
+                settings=self.settings,
+                db=self.db,
+                service=self.service,
+                bot=app.bot,
+            )
+            self._scheduler.start()
 
         async def post_shutdown(app: Application) -> None:
+            if self._scheduler is not None:
+                await self._scheduler.stop()
             await self.parser.aclose()
             self.db.close()
 
@@ -514,6 +642,8 @@ class FinanceTelegramBot:
         app.add_handler(CommandHandler("setbalance", self.cmd_setbalance))
         app.add_handler(CommandHandler("addwallet", self.cmd_addwallet))
         app.add_handler(CommandHandler("undo", self.cmd_undo))
+        app.add_handler(CommandHandler("backup", self.cmd_backup))
+        app.add_handler(CommandHandler("reminder", self.cmd_reminder))
         app.add_handler(CommandHandler("status", self.cmd_status))
         app.add_handler(CallbackQueryHandler(self.handle_callback))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text))

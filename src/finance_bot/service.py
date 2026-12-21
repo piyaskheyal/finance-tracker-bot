@@ -11,6 +11,7 @@ from .db import FinanceDB, resolve_period
 from .formatter import (
     format_amount,
     format_balances_table,
+    format_daily_reminder,
     format_debts_table,
     format_logged_batch,
     format_logged_entry,
@@ -241,6 +242,16 @@ class FinanceService:
             period_label=label,
         )
         return format_summary_report(summary, self.currency)
+
+    def get_daily_reminder_html(self, user_id: int, *, reminder_time: str = "23:00") -> str:
+        date_from, date_to, label = resolve_period("today", self.db.today())
+        summary = self.db.get_period_summary(
+            user_id,
+            date_from=date_from,
+            date_to=date_to,
+            period_label=label,
+        )
+        return format_daily_reminder(summary, currency=self.currency, reminder_time=reminder_time)
 
     def get_recent_html(self, user_id: int, limit: int = 15) -> str:
         txs = self.db.query_transactions(user_id, limit=limit)
