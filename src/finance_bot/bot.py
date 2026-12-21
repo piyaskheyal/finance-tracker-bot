@@ -324,10 +324,22 @@ class FinanceTelegramBot:
         parts = data.split(":", 2)
         action = parts[0]
 
+        if action == "setwal" and len(parts) == 3:
+            tx_id = int(parts[1])
+            wallet_slug = parts[2]
+            try:
+                html = self.service.update_entry_wallet(user_id, tx_id, wallet_slug)
+            except ValueError as exc:
+                await query.answer(str(exc), show_alert=True)
+                return
+            await query.answer("Wallet updated")
+            if html:
+                await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=build_entry_keyboard(tx_id))
+            return
+
         await query.answer()
 
         if action == "menu" and len(parts) >= 2:
-            tx_id = int(parts[1])
             html = self.service.render_entry_html(user_id, tx_id)
             if html:
                 await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=build_entry_keyboard(tx_id))
@@ -372,18 +384,6 @@ class FinanceTelegramBot:
             await query.edit_message_reply_markup(
                 reply_markup=build_wallet_keyboard(tx_id, wallets, allow_iou=allow_iou)
             )
-            return
-
-        if action == "setwal" and len(parts) == 3:
-            tx_id = int(parts[1])
-            wallet_slug = parts[2]
-            try:
-                html = self.service.update_entry_wallet(user_id, tx_id, wallet_slug)
-            except ValueError as exc:
-                await query.answer(str(exc), show_alert=True)
-                return
-            if html:
-                await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=build_entry_keyboard(tx_id))
             return
 
         if action == "setiou" and len(parts) >= 2:
