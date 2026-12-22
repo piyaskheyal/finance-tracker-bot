@@ -336,3 +336,10 @@ class FinanceService:
         if tx is None:
             return False, f"Transaction #{tx_id} was not found or already undone."
         return True, format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
+
+    def flip_entry_direction(self, user_id: int, tx_id: int) -> Optional[tuple[TransactionRecord, str]]:
+        tx = self.db.flip_debt_direction(user_id, tx_id)
+        if tx is None:
+            return None
+        html = format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
+        return tx, html

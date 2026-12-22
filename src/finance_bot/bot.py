@@ -34,7 +34,19 @@ def _chunk_buttons(buttons: list[InlineKeyboardButton], row_size: int) -> list[l
     return [buttons[i : i + row_size] for i in range(0, len(buttons), row_size)]
 
 
-def build_entry_keyboard(tx_id: int) -> InlineKeyboardMarkup:
+_FLIP_LABELS: dict[str, str] = {
+    "borrow": "Switch → Owes Me",
+    "lend": "Switch → I Owe",
+    "repay": "Switch → Collected",
+    "collect": "Switch → Repaid",
+}
+
+
+def build_entry_keyboard(tx_id: int, *, kind: Optional[str] = None) -> InlineKeyboardMarkup:
+    bottom_row: list[InlineKeyboardButton] = []
+    if kind in _FLIP_LABELS:
+        bottom_row.append(InlineKeyboardButton(_FLIP_LABELS[kind], callback_data=f"flipdir:{tx_id}"))
+    bottom_row.append(InlineKeyboardButton("Undo", callback_data=f"undo:{tx_id}"))
     return InlineKeyboardMarkup(
         [
             [
@@ -45,16 +57,14 @@ def build_entry_keyboard(tx_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton("Edit Amount", callback_data=f"amtprompt:{tx_id}"),
                 InlineKeyboardButton("Edit Desc", callback_data=f"descprompt:{tx_id}"),
             ],
-            [
-                InlineKeyboardButton("Undo", callback_data=f"undo:{tx_id}"),
-            ],
+            bottom_row,
         ]
     )
 
 
 def build_batch_keyboard(txs: list[TransactionRecord]) -> InlineKeyboardMarkup:
     if len(txs) == 1:
-        return build_entry_keyboard(txs[0].id)
+        return build_entry_keyboard(txs[0].id, kind=txs[0].kind)
     ids_csv = ",".join(str(t.id) for t in txs)
     edit_btns = [InlineKeyboardButton(f"Edit #{t.id}", callback_data=f"open:{t.id}") for t in txs[:6]]
     rows = _chunk_buttons(edit_btns, 3)
@@ -99,6 +109,10 @@ class FinanceTelegramBot:
         self._scheduler: Optional[DailyScheduler] = None
         # Tracks pending inline text edits: user_id -> (field, tx_id, chat_id, message_id)
         self._pending_edits: dict[int, tuple[str, int, int, int]] = {}
+
+    def _entry_keyboard(self, user_id: int, tx_id: int) -> InlineKeyboardMarkup:
+        tx = self.db.get_transaction(user_id, tx_id)
+        return build_entry_keyboard(tx_id, kind=tx.kind if tx is not None else None)
 
     def _is_authorized(self, update: Update) -> bool:
         user = update.effective_user
@@ -406,7 +420,7 @@ class FinanceTelegramBot:
         tx_id = int(raw_id)
         new_desc = " ".join(context.args[1:]).strip()
         ok, html = self.service.update_entry_description(update.effective_user.id, tx_id, new_desc)
-        markup = build_entry_keyboard(tx_id) if ok else None
+        markup = self._entry_keyboard(update.effective_user.id, tx_id) if ok else None
         await self._send_html(update, html, reply_markup=markup)
 
     # ------------------------------------------------------------------
@@ -441,7 +455,7 @@ class FinanceTelegramBot:
                     message_id=orig_msg_id,
                     text=response_html,
                     parse_mode=ParseMode.HTML,
-                    reply_markup=build_entry_keyboard(tx_id),
+                    reply_markup=self._entry_keyboard(user_id, tx_id),
                 )
             except BadRequest:
                 pass
@@ -481,7 +495,24 @@ class FinanceTelegramBot:
                 return
             await query.answer("Wallet updated")
             if html:
-                await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=build_entry_keyboard(tx_id))
+                await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=self._entry_keyboard(user_id, tx_id))
+            return
+
+        if action == "flipdir" and len(parts) >= 2:
+            tx_id = int(parts[1])
+            try:
+                flipped = self.service.flip_entry_direction(user_id, tx_id)
+            except ValueError as exc:
+                await query.answer(str(exc), show_alert=True)
+                return
+            await query.answer("Direction switched")
+            if flipped is not None:
+                tx, html = flipped
+                await query.edit_message_text(
+                    html,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=build_entry_keyboard(tx.id, kind=tx.kind),
+                )
             return
 
         await query.answer()
@@ -490,7 +521,7 @@ class FinanceTelegramBot:
             tx_id = int(parts[1])
             html = self.service.render_entry_html(user_id, tx_id)
             if html:
-                await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=build_entry_keyboard(tx_id))
+                await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=self._entry_keyboard(user_id, tx_id))
             return
 
         if action == "open" and len(parts) >= 2:
@@ -500,7 +531,7 @@ class FinanceTelegramBot:
                 await query.message.reply_text(
                     html,
                     parse_mode=ParseMode.HTML,
-                    reply_markup=build_entry_keyboard(tx_id),
+                    reply_markup=self._entry_keyboard(user_id, tx_id),
                 )
             return
 
@@ -518,7 +549,7 @@ class FinanceTelegramBot:
             category = parts[2]
             html = self.service.update_entry_category(user_id, tx_id, category)
             if html:
-                await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=build_entry_keyboard(tx_id))
+                await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=self._entry_keyboard(user_id, tx_id))
             return
 
         if action == "walmenu" and len(parts) >= 2:
@@ -538,7 +569,7 @@ class FinanceTelegramBot:
             tx_id = int(parts[1])
             html = self.service.set_entry_iou_only(user_id, tx_id)
             if html:
-                await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=build_entry_keyboard(tx_id))
+                await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=self._entry_keyboard(user_id, tx_id))
             return
 
         if action == "amtprompt" and len(parts) >= 2:
@@ -572,7 +603,7 @@ class FinanceTelegramBot:
         if action in {"amtcancel", "editcancel"} and len(parts) >= 2:
             tx_id = int(parts[1])
             self._pending_edits.pop(user_id, None)
-            await query.edit_message_reply_markup(reply_markup=build_entry_keyboard(tx_id))
+            await query.edit_message_reply_markup(reply_markup=self._entry_keyboard(user_id, tx_id))
             return
 
         if action == "undo" and len(parts) >= 2:
@@ -594,7 +625,7 @@ class FinanceTelegramBot:
                 await query.edit_message_text(
                     html,
                     parse_mode=ParseMode.HTML,
-                    reply_markup=build_entry_keyboard(tx_id),
+                    reply_markup=self._entry_keyboard(user_id, tx_id),
                 )
             return
 

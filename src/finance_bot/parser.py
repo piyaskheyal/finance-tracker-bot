@@ -7,15 +7,18 @@ import logging
 import re
 import time
 from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 import httpx
 from pydantic import ValidationError
 
+from .db import WALLET_ALIASES
 from .models import (
     EXPENSE_CATEGORIES,
     INCOME_CATEGORIES,
     ParsedMessage,
+    ParsedQuery,
 )
 
 logger = logging.getLogger(__name__)
@@ -216,34 +219,44 @@ def build_system_prompt(
     income_cats = ", ".join(INCOME_CATEGORIES)
 
     return f"""Return ONLY a compact JSON object for a personal finance tracker ({default_currency}). Never do math.
+NEVER invent amounts that are not in the user's message. If the message has no number/amount, intent MUST be "query" or "unknown".
 
 Today: {today.isoformat()} ({today.strftime('%A')}) | Yesterday: {yesterday.isoformat()}
-Wallets: {wallet_list} (default: {default_wallet})
+Wallets: {wallet_list} (if not mentioned, omit wallet)
 Expense categories: {expense_cats}
 Income categories: {income_cats}
 
 Intents:
-1. "log": entries=[{{"kind","amount","category","description","wallet","to_wallet","affects_wallet","counterparty","date"}}]
-   - Kinds: expense, income, transfer (wallet -> to_wallet), borrow (I owe counterparty; affects_wallet=false for IOU like "owe Rahim 500", true if cash received), lend (counterparty owes me), repay (I pay back counterparty), collect (counterparty pays me back).
-   - "description": ALWAYS include a short, useful label (1-6 words) of what/where the money went (e.g. "Vegetables", "Rickshaw (RUET to aunt's home)").
-   - "tk", "taka", "bdt", "৳", or bare numbers are amounts in {default_currency}. Omit wallet if not mentioned.
+1. "record": entries=[{{"kind","amount","category","description","wallet","to_wallet","affects_wallet","counterparty","date"}}]
+   - Kinds:
+     * expense: money spent
+     * income: money earned/received
+     * transfer: wallet -> to_wallet
+     * borrow: I owe someone ("I owe Rahim 500" -> affects_wallet=false; "borrowed 500 from Rahim cash" -> affects_wallet=true)
+     * lend: someone owes ME ("Shohan owes me 55tk from bkash", "lent 500 to Karim via bkash" -> wallet="bkash", affects_wallet=true)
+     * repay: I paid back someone I owed ("paid Rahim 300 back")
+     * collect: someone paid ME back ("Shohan paid me back 55 bkash")
+   - "description": short useful note (1-6 words) of what/where. NEVER put just a wallet name like "bkash" as description.
+   - "tk", "taka", "bdt", "৳", or bare numbers are amounts in {default_currency}.
    - Only include "date" (YYYY-MM-DD) if user specifies a date (e.g. "yesterday" -> "{yesterday.isoformat()}").
 2. "query": query={{"query_type","period","category","wallet","kind","person","limit"}}
-   - query_type: balances ("how much money do I/we have", "wallet balances"), debts_owed_by_me ("how much I owe", "who do I owe"), debts_owed_to_me ("who owes me"), debts_all ("all debts"), summary ("how much did I spend", "summary"), transactions ("show food expenses", "recent table"), person_history ("Rahim history").
+   - query_type: balances, debts_owed_by_me, debts_owed_to_me, debts_all, summary, transactions, person_history.
    - period: today, yesterday, this_week, last_7_days, this_month, last_month, this_year, all.
 3. "set_balance": balance_update={{"wallet","amount"}}
 4. "unknown": clarification="short hint"
 
 Examples:
-"bought vegetables 100 tk" -> {{"intent":"log","entries":[{{"kind":"expense","amount":100,"category":"Food","description":"Vegetables"}}]}}
-"rickshaw fare 60 tk cash from ruet to aunt's home" -> {{"intent":"log","entries":[{{"kind":"expense","amount":60,"category":"Transport","description":"Rickshaw (RUET to aunt's home)","wallet":"cash"}}]}}
-"Food order 100tk bkash" -> {{"intent":"log","entries":[{{"kind":"expense","amount":100,"category":"Food","description":"Food order","wallet":"bkash"}}]}}
-"bus 100 and coffee 80" -> {{"intent":"log","entries":[{{"kind":"expense","amount":100,"category":"Transport","description":"Bus"}},{{"kind":"expense","amount":80,"category":"Food","description":"Coffee"}}]}}
-"moved 2000 from bank to nagad" -> {{"intent":"log","entries":[{{"kind":"transfer","amount":2000,"category":"Transfer","description":"bank to nagad","wallet":"bank","to_wallet":"nagad"}}]}}
-"owe Rahim 500 for dinner" -> {{"intent":"log","entries":[{{"kind":"borrow","amount":500,"category":"Debt","description":"dinner","counterparty":"Rahim","affects_wallet":false}}]}}
+"bought vegetables 100 tk" -> {{"intent":"record","entries":[{{"kind":"expense","amount":100,"category":"Food","description":"Vegetables"}}]}}
+"rickshaw fare 60 tk cash from ruet to aunt's home" -> {{"intent":"record","entries":[{{"kind":"expense","amount":60,"category":"Transport","description":"Rickshaw (RUET to aunt's home)","wallet":"cash"}}]}}
+"bus 100 and coffee 80 bkash" -> {{"intent":"record","entries":[{{"kind":"expense","amount":100,"category":"Transport","description":"Bus"}},{{"kind":"expense","amount":80,"category":"Food","description":"Coffee","wallet":"bkash"}}]}}
+"moved 2000 from bank to nagad" -> {{"intent":"record","entries":[{{"kind":"transfer","amount":2000,"category":"Transfer","description":"Bank to Nagad","wallet":"bank","to_wallet":"nagad"}}]}}
+"I owe Rahim 500 for dinner" -> {{"intent":"record","entries":[{{"kind":"borrow","amount":500,"category":"Debt","description":"Dinner","counterparty":"Rahim","affects_wallet":false}}]}}
+"Shohan owes me 55tk from bkash" -> {{"intent":"record","entries":[{{"kind":"lend","amount":55,"category":"Debt","description":"Lent to Shohan","counterparty":"Shohan","wallet":"bkash","affects_wallet":true}}]}}
+"paid Rahim 300 back cash" -> {{"intent":"record","entries":[{{"kind":"repay","amount":300,"category":"Debt","description":"Repaid Rahim","counterparty":"Rahim","wallet":"cash","affects_wallet":true}}]}}
+"Shohan paid me back 55 bkash" -> {{"intent":"record","entries":[{{"kind":"collect","amount":55,"category":"Debt","description":"Collected from Shohan","counterparty":"Shohan","wallet":"bkash","affects_wallet":true}}]}}
 "how much money do we have" -> {{"intent":"query","query":{{"query_type":"balances"}}}}
 "how much I owe money" -> {{"intent":"query","query":{{"query_type":"debts_owed_by_me","period":"all"}}}}
-"show food expenses this week" -> {{"intent":"query","query":{{"query_type":"transactions","period":"this_week","category":"Food","kind":"expense"}}}}
+"give me the log of today" -> {{"intent":"query","query":{{"query_type":"transactions","period":"today"}}}}
 "set cash balance 5000" -> {{"intent":"set_balance","balance_update":{{"wallet":"cash","amount":5000}}}}
 """
 
@@ -310,6 +323,8 @@ def _sanitize_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Normalize small-model output quirks before Pydantic validation."""
     out = dict(data)
     intent = str(out.get("intent", "unknown")).strip().lower()
+    if intent in {"record", "add"}:
+        intent = "log"
     if intent not in {"log", "query", "set_balance", "unknown"}:
         intent = "unknown"
     out["intent"] = intent
@@ -601,6 +616,260 @@ class OllamaParser:
         except ValidationError as exc:
             raise ParserOutputError(f"Parsed JSON failed validation: {exc}") from exc
 
-        if manual_desc and parsed.intent == "log" and len(parsed.entries) == 1:
-            parsed.entries[0].description = manual_desc
+        parsed = apply_deterministic_guardrails(
+            parse_text,
+            parsed,
+            wallets=wallets,
+            manual_desc=manual_desc,
+        )
         return parsed
+
+
+# ----------------------------------------------------------------------
+# Layer 1: Deterministic Hybrid Guardrails
+# ----------------------------------------------------------------------
+_NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])(\d+(?:,\d{3})*(?:\.\d+)?)\s*([kK])?(?![A-Za-z0-9_]*\d)")
+_NUMBER_WORD_RE = re.compile(
+    r"\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|"
+    r"sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|"
+    r"hundred|thousand)\b",
+    re.IGNORECASE,
+)
+
+_PERSON_STOPWORDS = {
+    "i",
+    "me",
+    "my",
+    "we",
+    "us",
+    "you",
+    "who",
+    "someone",
+    "anyone",
+    "nobody",
+    "everyone",
+    "money",
+    "cash",
+    "bkash",
+    "nagad",
+    "bank",
+    "from",
+    "to",
+    "for",
+    "via",
+    "in",
+    "on",
+    "the",
+    "a",
+    "an",
+    "much",
+    "how",
+    "all",
+    "back",
+}
+
+_LEND_OWES_ME_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_.-]*)\s+owes?\s+me\b", re.IGNORECASE)
+_LEND_TO_RE = re.compile(r"\blent\b(?:\s+\d+(?:,\d{3})*(?:\.\d+)?\s*(?:tk|taka|bdt|৳)?)?\s+(?:to\s+)?([A-Za-z][A-Za-z0-9_.-]*)\b", re.IGNORECASE)
+_BORROW_I_OWE_RE = re.compile(r"(?:^|\bi\s+)owe\s+([A-Za-z][A-Za-z0-9_.-]*)\b", re.IGNORECASE)
+_BORROW_FROM_RE = re.compile(r"\bborrowed\b.*\bfrom\s+([A-Za-z][A-Za-z0-9_.-]*)\b", re.IGNORECASE)
+_COLLECT_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9_.-]*)\s+(?:paid\s+me\s+back|paid\s+back|repaid\s+me|returned(?:\s+me)?)\b",
+    re.IGNORECASE,
+)
+_REPAY_BACK_RE = re.compile(
+    r"\b(?:paid|repaid|returned|gave)\s+([A-Za-z][A-Za-z0-9_.-]*)\b.*\bback\b|\brepaid\s+([A-Za-z][A-Za-z0-9_.-]*)\b",
+    re.IGNORECASE,
+)
+_BARE_WALLET_PREFIX_RE = re.compile(r"^(?:from|via|by|in|on|to|with|using)\s+", re.IGNORECASE)
+
+
+def _extract_numeric_amounts(text: str) -> set[Decimal]:
+    amounts: set[Decimal] = set()
+    for num_str, k_suffix in _NUMBER_TOKEN_RE.findall(text):
+        try:
+            val = Decimal(num_str.replace(",", ""))
+        except InvalidOperation:
+            continue
+        if k_suffix:
+            val *= Decimal("1000")
+        amounts.add(val.normalize())
+    return amounts
+
+
+def _find_mentioned_wallets(text: str, known_wallets: list[str]) -> list[str]:
+    """Return canonical wallet slugs explicitly named in text (deduplicated, in order)."""
+    alias_to_slug: dict[str, str] = dict(WALLET_ALIASES)
+    for w in known_wallets:
+        slug = w.strip().lower()
+        if slug:
+            alias_to_slug[slug] = slug
+            alias_to_slug[slug.replace("_", " ")] = slug
+
+    # Match longer phrases first (e.g. 'bank account', 'b-kash')
+    found: list[str] = []
+    lowered = text.lower()
+    for alias in sorted(alias_to_slug.keys(), key=len, reverse=True):
+        if alias in {"hand", "pocket", "card", "debit"}:
+            # Skip overly generic words unless paired with preposition? Keep strict core wallet terms.
+            continue
+        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", re.IGNORECASE)
+        if pattern.search(lowered):
+            slug = alias_to_slug[alias]
+            if slug not in found:
+                found.append(slug)
+    return found
+
+
+def _infer_query_from_text(text: str) -> Optional[ParsedQuery]:
+    """Conservative fallback when the LLM mistakenly logged fake entries on a numberless query."""
+    low = text.lower()
+    period = "this_month"
+    if "today" in low:
+        period = "today"
+    elif "yesterday" in low:
+        period = "yesterday"
+    elif "this week" in low:
+        period = "this_week"
+    elif "last 7" in low or "past week" in low:
+        period = "last_7_days"
+    elif "last month" in low:
+        period = "last_month"
+    elif "this year" in low:
+        period = "this_year"
+    elif "all time" in low or "all " in low:
+        period = "all"
+
+    if any(k in low for k in ("who owes me", "owes me", "owed to me")):
+        return ParsedQuery(query_type="debts_owed_to_me", period="all")
+    if any(k in low for k in ("do i owe", "i owe", "owe money", "who do i owe")):
+        return ParsedQuery(query_type="debts_owed_by_me", period="all")
+    if "debt" in low:
+        return ParsedQuery(query_type="debts_all", period="all")
+    if any(k in low for k in ("balance", "how much money", "wallets")):
+        return ParsedQuery(query_type="balances", period="all")
+    if any(k in low for k in ("summary", "how much did i spend", "total spent")):
+        return ParsedQuery(query_type="summary", period=period)  # type: ignore[arg-type]
+    if any(k in low for k in ("log", "record", "table", "recent", "transactions", "expenses", "history", "show", "give me")):
+        return ParsedQuery(query_type="transactions", period=period)  # type: ignore[arg-type]
+    return None
+
+
+def _is_valid_person(candidate: Optional[str]) -> bool:
+    return bool(candidate and candidate.strip().lower() not in _PERSON_STOPWORDS)
+
+
+def _default_debt_description(kind: str, counterparty: Optional[str]) -> str:
+    if not counterparty:
+        return ""
+    if kind == "lend":
+        return f"Lent to {counterparty}"
+    if kind == "borrow":
+        return f"Borrowed from {counterparty}"
+    if kind == "repay":
+        return f"Repaid {counterparty}"
+    if kind == "collect":
+        return f"Collected from {counterparty}"
+    return ""
+
+
+def apply_deterministic_guardrails(
+    raw_text: str,
+    parsed: ParsedMessage,
+    *,
+    wallets: list[str],
+    manual_desc: Optional[str] = None,
+) -> ParsedMessage:
+    """Enforce deterministic English rules on top of small-model JSON output."""
+    if parsed.intent != "log" or not parsed.entries:
+        return parsed
+
+    # 1. Anti-hallucination amount verification
+    text_amounts = _extract_numeric_amounts(raw_text)
+    has_number_words = bool(_NUMBER_WORD_RE.search(raw_text))
+    if not text_amounts and not has_number_words:
+        logger.warning("Blocked hallucinated log entry on numberless text: %r", raw_text)
+        inferred = _infer_query_from_text(raw_text)
+        if inferred is not None:
+            return ParsedMessage(intent="query", query=inferred)
+        return ParsedMessage(
+            intent="unknown",
+            clarification="I didn't see an amount in that message. Include a number to log an entry, or ask a question like 'show today's transactions'.",
+        )
+
+    if text_amounts and not has_number_words:
+        verified = [e for e in parsed.entries if e.amount.normalize() in text_amounts]
+        if verified:
+            parsed.entries = verified
+        else:
+            logger.warning(
+                "Dropped hallucinated amounts %s not present in text amounts %s",
+                [str(e.amount) for e in parsed.entries],
+                [str(a) for a in text_amounts],
+            )
+            return ParsedMessage(
+                intent="unknown",
+                clarification="I couldn't match the amount in your message. Please rephrase with the exact amount (e.g. 'rickshaw 20tk').",
+            )
+
+    # Single-entry syntactic & wallet guardrails
+    if len(parsed.entries) == 1:
+        entry = parsed.entries[0]
+
+        # 2. Unambiguous English debt direction enforcement
+        m_collect = _COLLECT_RE.search(raw_text)
+        m_repay = _REPAY_BACK_RE.search(raw_text)
+        m_lend_owes = _LEND_OWES_ME_RE.search(raw_text)
+        m_lend_to = _LEND_TO_RE.search(raw_text)
+        m_borrow_owe = _BORROW_I_OWE_RE.search(raw_text)
+        m_borrow_from = _BORROW_FROM_RE.search(raw_text)
+
+        if m_collect and _is_valid_person(m_collect.group(1)):
+            entry.kind = "collect"
+            entry.counterparty = m_collect.group(1).strip()
+            entry.category = "Debt"
+            entry.affects_wallet = True
+        elif m_repay:
+            person = m_repay.group(1) or m_repay.group(2)
+            if _is_valid_person(person):
+                entry.kind = "repay"
+                entry.counterparty = person.strip()
+                entry.category = "Debt"
+                entry.affects_wallet = True
+        elif m_lend_owes and _is_valid_person(m_lend_owes.group(1)):
+            entry.kind = "lend"
+            entry.counterparty = m_lend_owes.group(1).strip()
+            entry.category = "Debt"
+        elif m_lend_to and _is_valid_person(m_lend_to.group(1)):
+            entry.kind = "lend"
+            entry.counterparty = m_lend_to.group(1).strip()
+            entry.category = "Debt"
+            entry.affects_wallet = True
+        elif m_borrow_from and _is_valid_person(m_borrow_from.group(1)):
+            entry.kind = "borrow"
+            entry.counterparty = m_borrow_from.group(1).strip()
+            entry.category = "Debt"
+            entry.affects_wallet = True
+        elif m_borrow_owe and _is_valid_person(m_borrow_owe.group(1)):
+            entry.kind = "borrow"
+            entry.counterparty = m_borrow_owe.group(1).strip()
+            entry.category = "Debt"
+
+        # 3. Explicit wallet extraction & bare-wallet description cleanup
+        if entry.kind != "transfer":
+            mentioned_wallets = _find_mentioned_wallets(raw_text, wallets)
+            if len(mentioned_wallets) == 1:
+                explicit_wallet = mentioned_wallets[0]
+                if entry.wallet is None or not entry.affects_wallet:
+                    entry.wallet = explicit_wallet
+                    entry.affects_wallet = True
+
+            if not manual_desc and entry.description:
+                stripped_desc = _BARE_WALLET_PREFIX_RE.sub("", entry.description.strip()).strip().lower()
+                known_wallet_words = set(WALLET_ALIASES.keys()) | {w.lower() for w in wallets}
+                if stripped_desc in known_wallet_words:
+                    entry.description = _default_debt_description(entry.kind, entry.counterparty)
+
+        if manual_desc:
+            entry.description = manual_desc
+
+    return parsed

@@ -207,3 +207,152 @@ async def test_manual_description_override_from_inline_desc_tag() -> None:
     assert sent_payload["messages"][1]["content"] == "rickshaw 60tk cash"
     assert parsed.intent == "log"
     assert parsed.entries[0].description == "RUET to aunt's home"
+
+
+@respx.mock
+async def test_guardrail_fixes_shohan_owes_me_from_bkash_even_when_llm_fails() -> None:
+    """Reproduces the exact #28 bug: LLM returns borrow + IOU + desc='bkash'; guardrail fixes all 3."""
+    respx.post("http://ollama.local:11434/api/chat").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "intent": "record",
+                            "entries": [
+                                {
+                                    "kind": "borrow",
+                                    "amount": 55,
+                                    "category": "Debt",
+                                    "description": "bkash",
+                                    "counterparty": "Shohan",
+                                    "affects_wallet": False,
+                                    "wallet": None,
+                                }
+                            ],
+                        }
+                    )
+                }
+            },
+        )
+    )
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b", num_thread=4)
+    try:
+        parsed = await parser.parse(
+            "Shohan owes me 55tk from bkash",
+            today=date(2026, 12, 23),
+            wallets=["cash", "bkash", "nagad", "bank"],
+        )
+    finally:
+        await parser.aclose()
+
+    assert parsed.intent == "log"
+    assert len(parsed.entries) == 1
+    entry = parsed.entries[0]
+    assert entry.kind == "lend"
+    assert entry.counterparty == "Shohan"
+    assert entry.amount == Decimal("55")
+    assert entry.wallet == "bkash"
+    assert entry.affects_wallet is True
+    assert entry.description == "Lent to Shohan"
+
+
+@respx.mock
+async def test_guardrail_blocks_hallucinated_log_on_give_me_the_log_of_today() -> None:
+    """Reproduces the #16-#19 bug: LLM hallucinates 2 entries on a numberless query."""
+    respx.post("http://ollama.local:11434/api/chat").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "intent": "log",
+                            "entries": [
+                                {"kind": "expense", "amount": 100, "category": "Food", "description": "Food order", "wallet": "bkash"},
+                                {"kind": "expense", "amount": 80, "category": "Transport", "description": "Bus ticket", "wallet": "bkash"},
+                            ],
+                        }
+                    )
+                }
+            },
+        )
+    )
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b", num_thread=4)
+    try:
+        parsed = await parser.parse(
+            "give me the log of today",
+            today=date(2026, 12, 23),
+            wallets=["cash", "bkash", "nagad", "bank"],
+        )
+    finally:
+        await parser.aclose()
+
+    assert parsed.intent == "query"
+    assert parsed.entries == []
+    assert parsed.query is not None
+    assert parsed.query.query_type == "transactions"
+    assert parsed.query.period == "today"
+
+
+@respx.mock
+async def test_guardrail_enforces_repay_and_collect_and_preserves_iou_borrow() -> None:
+    respx.post("http://ollama.local:11434/api/chat").mock(
+        side_effect=[
+            # 1. "Shohan paid me back 55 bkash" misclassified as repay -> fixed to collect
+            httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "intent": "record",
+                                "entries": [
+                                    {"kind": "repay", "amount": 55, "category": "Debt", "description": "bkash", "counterparty": "Shohan"}
+                                ],
+                            }
+                        )
+                    }
+                },
+            ),
+            # 2. "I owe Rahim 500 for dinner" stays borrow + IOU (no wallet mentioned)
+            httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "intent": "record",
+                                "entries": [
+                                    {
+                                        "kind": "lend",
+                                        "amount": 500,
+                                        "category": "Debt",
+                                        "description": "Dinner",
+                                        "counterparty": "Rahim",
+                                        "affects_wallet": False,
+                                    }
+                                ],
+                            }
+                        )
+                    }
+                },
+            ),
+        ]
+    )
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b", num_thread=4)
+    try:
+        p1 = await parser.parse("Shohan paid me back 55 bkash", today=date(2026, 12, 23), wallets=["cash", "bkash"])
+        p2 = await parser.parse("I owe Rahim 500 for dinner", today=date(2026, 12, 23), wallets=["cash", "bkash"])
+    finally:
+        await parser.aclose()
+
+    assert p1.entries[0].kind == "collect"
+    assert p1.entries[0].wallet == "bkash"
+    assert p1.entries[0].description == "Collected from Shohan"
+
+    assert p2.entries[0].kind == "borrow"
+    assert p2.entries[0].counterparty == "Rahim"
+    assert p2.entries[0].affects_wallet is False
+    assert p2.entries[0].description == "Dinner"

@@ -553,6 +553,28 @@ class FinanceDB:
 
         return self.get_transaction(user_id, tx_id)
 
+    def flip_debt_direction(self, user_id: int, tx_id: int) -> Optional[TransactionRecord]:
+        """Flip debt direction: borrow <-> lend, repay <-> collect."""
+        flip_map: dict[str, str] = {
+            "borrow": "lend",
+            "lend": "borrow",
+            "repay": "collect",
+            "collect": "repay",
+        }
+        with self._lock:
+            existing = self.get_transaction(user_id, tx_id, include_deleted=False)
+            if existing is None:
+                return None
+            new_kind = flip_map.get(existing.kind)
+            if new_kind is None:
+                raise ValueError("Only debt entries can flip direction.")
+            self._conn.execute(
+                "UPDATE transactions SET kind = ? WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
+                (new_kind, user_id, tx_id),
+            )
+            self._conn.commit()
+        return self.get_transaction(user_id, tx_id)
+
     def soft_delete_transaction(self, user_id: int, tx_id: int) -> Optional[TransactionRecord]:
         now = self._now_iso()
         with self._lock:

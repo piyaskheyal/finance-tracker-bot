@@ -169,3 +169,45 @@ def test_inline_keyboards_build_expected_callbacks() -> None:
     assert "setwal:7:bkash" in wal_cbs
     assert "setiou:7" in wal_cbs
     assert wal_cbs[-1] == "menu:7"
+
+
+def test_flip_debt_direction_updates_debt_summary_and_wallet_balance() -> None:
+    db = FinanceDB(":memory:", default_currency="BDT", default_wallet="cash", timezone="Asia/Dhaka")
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b")
+    service = FinanceService(db, parser)
+    try:
+        db.set_wallet_balance(USER_ID, "bkash", 100000)  # 1,000 BDT
+        tx = db.add_transaction(
+            USER_ID,
+            kind="borrow",
+            amount_minor=5500,
+            counterparty="Shohan",
+            wallet_name="bkash",
+            affects_wallet=True,
+            description="Test",
+        )
+        # Borrow added 55 -> bKash = 1,055; I owe Shohan 55
+        assert {w.name: w.balance_minor for w in db.get_wallet_balances(USER_ID)}["bkash"] == 105500
+        assert len(db.get_debt_summary(USER_ID, direction="owed_by_me")) == 1
+
+        # Flip to lend -> bKash becomes 945; Shohan owes me 55
+        flipped = service.flip_entry_direction(USER_ID, tx.id)
+        assert flipped is not None
+        updated_tx, html = flipped
+        assert updated_tx.kind == "lend"
+        assert "Lent / Owed To Me" in html
+        assert {w.name: w.balance_minor for w in db.get_wallet_balances(USER_ID)}["bkash"] == 94500
+        assert len(db.get_debt_summary(USER_ID, direction="owed_by_me")) == 0
+        owed_to_me = db.get_debt_summary(USER_ID, direction="owed_to_me")
+        assert len(owed_to_me) == 1 and owed_to_me[0].owed_to_me_minor == 5500
+
+        # Keyboard includes flipdir button for debt kinds only
+        kb_debt = build_entry_keyboard(tx.id, kind="lend")
+        debt_cbs = [btn.callback_data for row in kb_debt.inline_keyboard for btn in row]
+        assert f"flipdir:{tx.id}" in debt_cbs
+
+        kb_exp = build_entry_keyboard(tx.id, kind="expense")
+        exp_cbs = [btn.callback_data for row in kb_exp.inline_keyboard for btn in row]
+        assert f"flipdir:{tx.id}" not in exp_cbs
+    finally:
+        db.close()
