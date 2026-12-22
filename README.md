@@ -134,6 +134,7 @@ sudo systemctl enable --now finance-bot
 | `/debts [owe\|owed]` | Table of money you owe and money owed to you |
 | `/setbalance <wallet> <amount>` | Set a wallet's current balance (e.g. `/setbalance cash 5000`) |
 | `/addwallet <name>` | Add a custom wallet (e.g. `/addwallet Rocket`) |
+| `/desc <id> <text>` | Set or edit the description of any transaction by ID |
 | `/undo` | Undo your most recent transaction |
 | `/backup` | Take a hot SQLite backup now and send the `.db` file to Telegram |
 | `/reminder [HH:MM\|on\|off\|test]` | View, pause/resume, test, or change the daily check-in time (e.g. `/reminder 23:00` or `/reminder 11pm`) |

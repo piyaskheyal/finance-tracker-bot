@@ -325,3 +325,14 @@ class FinanceService:
         if tx is None:
             return False, f"Transaction #{tx_id} was not found or already undone."
         return True, format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
+
+    def update_entry_description(self, user_id: int, tx_id: int, desc_text: str) -> tuple[bool, str]:
+        cleaned = " ".join(desc_text.strip().split())
+        if not cleaned:
+            return False, "Please send a short description (e.g. <code>Vegetables</code> or <code>RUET to aunt's home</code>)."
+        if cleaned.lower() in {"-", "clear", "none"}:
+            cleaned = ""
+        tx = self.db.update_transaction(user_id, tx_id, description=cleaned)
+        if tx is None:
+            return False, f"Transaction #{tx_id} was not found or already undone."
+        return True, format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")

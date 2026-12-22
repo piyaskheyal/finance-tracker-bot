@@ -23,6 +23,19 @@ logger = logging.getLogger(__name__)
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MANUAL_DESC_RE = re.compile(r"(?:^|\s)(?:desc|description|note)\s*[:=-]\s*(.+)$", re.IGNORECASE)
+
+
+def extract_manual_description(text: str) -> tuple[str, Optional[str]]:
+    """Extract an explicit trailing 'desc: ...' or 'note: ...' manual description."""
+    match = _MANUAL_DESC_RE.search(text)
+    if not match:
+        return text.strip(), None
+    manual_desc = " ".join(match.group(1).strip().split())
+    prefix = text[: match.start()].strip(" ,;-")
+    if not manual_desc or not prefix:
+        return text.strip(), None
+    return prefix, manual_desc
 
 CATEGORY_SYNONYMS: dict[str, str] = {
     "food": "Food",
@@ -212,6 +225,7 @@ Income categories: {income_cats}
 Intents:
 1. "log": entries=[{{"kind","amount","category","description","wallet","to_wallet","affects_wallet","counterparty","date"}}]
    - Kinds: expense, income, transfer (wallet -> to_wallet), borrow (I owe counterparty; affects_wallet=false for IOU like "owe Rahim 500", true if cash received), lend (counterparty owes me), repay (I pay back counterparty), collect (counterparty pays me back).
+   - "description": ALWAYS include a short, useful label (1-6 words) of what/where the money went (e.g. "Vegetables", "Rickshaw (RUET to aunt's home)").
    - "tk", "taka", "bdt", "৳", or bare numbers are amounts in {default_currency}. Omit wallet if not mentioned.
    - Only include "date" (YYYY-MM-DD) if user specifies a date (e.g. "yesterday" -> "{yesterday.isoformat()}").
 2. "query": query={{"query_type","period","category","wallet","kind","person","limit"}}
@@ -221,9 +235,10 @@ Intents:
 4. "unknown": clarification="short hint"
 
 Examples:
-"rickshaw 10tk" -> {{"intent":"log","entries":[{{"kind":"expense","amount":10,"category":"Transport","description":"rickshaw"}}]}}
+"bought vegetables 100 tk" -> {{"intent":"log","entries":[{{"kind":"expense","amount":100,"category":"Food","description":"Vegetables"}}]}}
+"rickshaw fare 60 tk cash from ruet to aunt's home" -> {{"intent":"log","entries":[{{"kind":"expense","amount":60,"category":"Transport","description":"Rickshaw (RUET to aunt's home)","wallet":"cash"}}]}}
 "Food order 100tk bkash" -> {{"intent":"log","entries":[{{"kind":"expense","amount":100,"category":"Food","description":"Food order","wallet":"bkash"}}]}}
-"bus 100 and coffee 80" -> {{"intent":"log","entries":[{{"kind":"expense","amount":100,"category":"Transport","description":"bus"}},{{"kind":"expense","amount":80,"category":"Food","description":"coffee"}}]}}
+"bus 100 and coffee 80" -> {{"intent":"log","entries":[{{"kind":"expense","amount":100,"category":"Transport","description":"Bus"}},{{"kind":"expense","amount":80,"category":"Food","description":"Coffee"}}]}}
 "moved 2000 from bank to nagad" -> {{"intent":"log","entries":[{{"kind":"transfer","amount":2000,"category":"Transfer","description":"bank to nagad","wallet":"bank","to_wallet":"nagad"}}]}}
 "owe Rahim 500 for dinner" -> {{"intent":"log","entries":[{{"kind":"borrow","amount":500,"category":"Debt","description":"dinner","counterparty":"Rahim","affects_wallet":false}}]}}
 "how much money do we have" -> {{"intent":"query","query":{{"query_type":"balances"}}}}
@@ -514,6 +529,7 @@ class OllamaParser:
         today: date,
         wallets: list[str],
     ) -> ParsedMessage:
+        parse_text, manual_desc = extract_manual_description(text)
         system_prompt = build_system_prompt(
             today=today,
             wallets=wallets,
@@ -536,7 +552,7 @@ class OllamaParser:
             "options": options,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": text.strip()},
+                {"role": "user", "content": parse_text},
             ],
         }
         if self.disable_thinking:
@@ -581,6 +597,10 @@ class OllamaParser:
         sanitized = _sanitize_payload(raw_obj)
 
         try:
-            return ParsedMessage.model_validate(sanitized)
+            parsed = ParsedMessage.model_validate(sanitized)
         except ValidationError as exc:
             raise ParserOutputError(f"Parsed JSON failed validation: {exc}") from exc
+
+        if manual_desc and parsed.intent == "log" and len(parsed.entries) == 1:
+            parsed.entries[0].description = manual_desc
+        return parsed

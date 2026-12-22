@@ -138,8 +138,7 @@ def format_logged_entry(
         dst = tx.to_wallet_display or tx.to_wallet_name or "?"
         lines.append(f"<b>Route:</b> {escape(src)} → {escape(dst)}")
         lines.append(f"<b>Amount:</b> {escape(format_amount(tx.amount_minor, currency))}")
-        if tx.description:
-            lines.append(f"<b>Note:</b> {escape(tx.description)}")
+        lines.append(f"<b>Description:</b> {escape(tx.description or '—')}")
         if tx.wallet_id in wallet_balances:
             wb = wallet_balances[tx.wallet_id]
             lines.append(f"<b>{escape(wb.display_name)} Bal:</b> {escape(format_amount(wb.balance_minor, currency))}")
@@ -149,8 +148,7 @@ def format_logged_entry(
     else:
         if tx.counterparty:
             lines.append(f"<b>Person:</b> {escape(tx.counterparty)}")
-        if tx.description:
-            lines.append(f"<b>Item:</b> {escape(tx.description)}")
+        lines.append(f"<b>Description:</b> {escape(tx.description or '—')}")
         lines.append(f"<b>Amount:</b> {escape(format_amount(tx.amount_minor, currency))}")
         lines.append(f"<b>Category:</b> {escape(tx.category)}")
         if tx.affects_wallet and tx.wallet_id is not None:
@@ -187,7 +185,7 @@ def format_logged_batch(
         rows.append(
             [
                 f"#{tx.id}",
-                truncate(item, 13),
+                truncate(item, 18),
                 truncate(tx.category, 9),
                 truncate(wallet, 8),
                 _tx_signed_display(tx),
@@ -195,7 +193,7 @@ def format_logged_batch(
         )
 
     table = render_table(
-        ["ID", "Item", "Cat", "Wallet", currency],
+        ["ID", "Description", "Cat", "Wallet", currency],
         rows,
         alignments=["l", "l", "l", "l", "r"],
         footer=["", f"{len(txs)} items", "", "Total", format_number(total_minor)],
@@ -251,9 +249,9 @@ def format_transactions_table(
             [
                 str(tx.id),
                 short_date,
-                truncate(label, 14),
-                truncate(cat_or_kind, 9),
-                truncate(wallet_str, 6),
+                truncate(label, 20),
+                truncate(cat_or_kind, 8),
+                truncate(wallet_str, 5),
                 _tx_signed_display(tx),
             ]
         )
@@ -265,7 +263,7 @@ def format_transactions_table(
         footer = ["", "", f"{len(txs)} rows", "Total", "", f"+{format_number(income_total)}"]
 
     table = render_table(
-        ["#", "Date", "Item", "Cat", "Wal", currency],
+        ["#", "Date", "Description", "Cat", "Wal", currency],
         rows,
         alignments=["r", "l", "l", "l", "l", "r"],
         footer=footer,
@@ -504,6 +502,7 @@ def format_help_text(default_currency: str = "BDT", default_wallet: str = "Cash"
         "/debts — Full debt table (owe & owed)\n"
         "/setbalance &lt;wallet&gt; &lt;amount&gt; — Set wallet balance\n"
         "/addwallet &lt;name&gt; — Add a new wallet\n"
+        "/desc &lt;id&gt; &lt;text&gt; — Edit an entry's description\n"
         "/undo — Undo your last entry\n"
         "/backup — Save &amp; download a SQLite DB backup\n"
         "/reminder [HH:MM|on|off|test] — Daily reminder settings\n"

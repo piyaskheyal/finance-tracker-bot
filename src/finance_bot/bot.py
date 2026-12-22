@@ -43,6 +43,9 @@ def build_entry_keyboard(tx_id: int) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("Edit Amount", callback_data=f"amtprompt:{tx_id}"),
+                InlineKeyboardButton("Edit Desc", callback_data=f"descprompt:{tx_id}"),
+            ],
+            [
                 InlineKeyboardButton("Undo", callback_data=f"undo:{tx_id}"),
             ],
         ]
@@ -94,8 +97,8 @@ class FinanceTelegramBot:
         self.parser = parser
         self.service = FinanceService(db, parser)
         self._scheduler: Optional[DailyScheduler] = None
-        # Tracks pending amount edits: user_id -> (tx_id, chat_id, message_id)
-        self._pending_amount_edits: dict[int, tuple[int, int, int]] = {}
+        # Tracks pending inline text edits: user_id -> (field, tx_id, chat_id, message_id)
+        self._pending_edits: dict[int, tuple[str, int, int, int]] = {}
 
     def _is_authorized(self, update: Update) -> bool:
         user = update.effective_user
@@ -383,6 +386,29 @@ class FinanceTelegramBot:
             f"Daily reminder set to <b>{escape(new_time)}</b> ({escape(self.settings.timezone)}).",
         )
 
+    async def cmd_desc(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            await self._reject_unauthorized(update)
+            return
+        assert update.effective_user is not None
+        if not context.args or len(context.args) < 2:
+            await self._send_html(
+                update,
+                "Usage: <code>/desc &lt;id&gt; &lt;new description&gt;</code>\n"
+                "Example: <code>/desc 42 RUET to aunt's home</code>\n"
+                "Tip: send <code>/desc 42 clear</code> to remove the description.",
+            )
+            return
+        raw_id = context.args[0].lstrip("#")
+        if not raw_id.isdigit():
+            await self._send_html(update, "First argument must be a transaction ID (e.g. <code>/desc 42 Vegetables</code>).")
+            return
+        tx_id = int(raw_id)
+        new_desc = " ".join(context.args[1:]).strip()
+        ok, html = self.service.update_entry_description(update.effective_user.id, tx_id, new_desc)
+        markup = build_entry_keyboard(tx_id) if ok else None
+        await self._send_html(update, html, reply_markup=markup)
+
     # ------------------------------------------------------------------
     # Natural-language message handler
     # ------------------------------------------------------------------
@@ -398,14 +424,17 @@ class FinanceTelegramBot:
 
         user_id = update.effective_user.id
 
-        # Check if we are waiting for a corrected amount from an inline Edit Amount button
-        if user_id in self._pending_amount_edits:
-            tx_id, orig_chat_id, orig_msg_id = self._pending_amount_edits[user_id]
-            ok, response_html = self.service.update_entry_amount(user_id, tx_id, text)
+        # Check if we are waiting for a corrected amount or description from an inline button
+        if user_id in self._pending_edits:
+            field, tx_id, orig_chat_id, orig_msg_id = self._pending_edits[user_id]
+            if field == "amount":
+                ok, response_html = self.service.update_entry_amount(user_id, tx_id, text)
+            else:
+                ok, response_html = self.service.update_entry_description(user_id, tx_id, text)
             if not ok:
                 await self._send_html(update, response_html)
                 return
-            self._pending_amount_edits.pop(user_id, None)
+            self._pending_edits.pop(user_id, None)
             try:
                 await context.bot.edit_message_text(
                     chat_id=orig_chat_id,
@@ -416,7 +445,8 @@ class FinanceTelegramBot:
                 )
             except BadRequest:
                 pass
-            await self._send_html(update, f"Updated amount for <b>#{tx_id}</b>.")
+            label = "amount" if field == "amount" else "description"
+            await self._send_html(update, f"Updated {label} for <b>#{tx_id}</b>.")
             return
 
         if update.effective_chat:
@@ -457,6 +487,7 @@ class FinanceTelegramBot:
         await query.answer()
 
         if action == "menu" and len(parts) >= 2:
+            tx_id = int(parts[1])
             html = self.service.render_entry_html(user_id, tx_id)
             if html:
                 await query.edit_message_text(html, parse_mode=ParseMode.HTML, reply_markup=build_entry_keyboard(tx_id))
@@ -513,9 +544,9 @@ class FinanceTelegramBot:
         if action == "amtprompt" and len(parts) >= 2:
             tx_id = int(parts[1])
             if query.message:
-                self._pending_amount_edits[user_id] = (tx_id, query.message.chat_id, query.message.message_id)
+                self._pending_edits[user_id] = ("amount", tx_id, query.message.chat_id, query.message.message_id)
                 cancel_kb = InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("Cancel", callback_data=f"amtcancel:{tx_id}")]]
+                    [[InlineKeyboardButton("Cancel", callback_data=f"editcancel:{tx_id}")]]
                 )
                 await query.edit_message_reply_markup(reply_markup=cancel_kb)
                 await query.message.reply_text(
@@ -524,15 +555,29 @@ class FinanceTelegramBot:
                 )
             return
 
-        if action == "amtcancel" and len(parts) >= 2:
+        if action == "descprompt" and len(parts) >= 2:
             tx_id = int(parts[1])
-            self._pending_amount_edits.pop(user_id, None)
+            if query.message:
+                self._pending_edits[user_id] = ("description", tx_id, query.message.chat_id, query.message.message_id)
+                cancel_kb = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("Cancel", callback_data=f"editcancel:{tx_id}")]]
+                )
+                await query.edit_message_reply_markup(reply_markup=cancel_kb)
+                await query.message.reply_text(
+                    f"Send the new description for <b>#{tx_id}</b> (e.g. <code>Vegetables</code> or <code>RUET to aunt's home</code>):",
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+
+        if action in {"amtcancel", "editcancel"} and len(parts) >= 2:
+            tx_id = int(parts[1])
+            self._pending_edits.pop(user_id, None)
             await query.edit_message_reply_markup(reply_markup=build_entry_keyboard(tx_id))
             return
 
         if action == "undo" and len(parts) >= 2:
             tx_id = int(parts[1])
-            self._pending_amount_edits.pop(user_id, None)
+            self._pending_edits.pop(user_id, None)
             html = self.service.undo_entry(user_id, tx_id)
             if html:
                 await query.edit_message_text(
@@ -600,6 +645,7 @@ class FinanceTelegramBot:
                 BotCommand("debts", "Money you owe & owed to you"),
                 BotCommand("setbalance", "Set a wallet's balance"),
                 BotCommand("addwallet", "Add a new wallet"),
+                BotCommand("desc", "Edit an entry's description"),
                 BotCommand("undo", "Undo last logged entry"),
                 BotCommand("backup", "Backup database & send .db file"),
                 BotCommand("reminder", "Configure daily 11 PM reminder"),
@@ -641,6 +687,7 @@ class FinanceTelegramBot:
         app.add_handler(CommandHandler(["debts", "owe"], self.cmd_debts))
         app.add_handler(CommandHandler("setbalance", self.cmd_setbalance))
         app.add_handler(CommandHandler("addwallet", self.cmd_addwallet))
+        app.add_handler(CommandHandler(["desc", "description"], self.cmd_desc))
         app.add_handler(CommandHandler("undo", self.cmd_undo))
         app.add_handler(CommandHandler("backup", self.cmd_backup))
         app.add_handler(CommandHandler("reminder", self.cmd_reminder))

@@ -164,3 +164,46 @@ async def test_parse_treats_default_wallet_placeholder_as_none() -> None:
     assert len(parsed.entries) == 1
     assert parsed.entries[0].wallet is None
     assert parsed.entries[0].date == "2026-12-21"
+
+
+@respx.mock
+async def test_manual_description_override_from_inline_desc_tag() -> None:
+    route = respx.post("http://ollama.local:11434/api/chat").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "intent": "log",
+                            "entries": [
+                                {
+                                    "kind": "expense",
+                                    "amount": 60,
+                                    "category": "Transport",
+                                    "description": "rickshaw",
+                                    "wallet": "cash",
+                                }
+                            ],
+                        }
+                    )
+                }
+            },
+        )
+    )
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b", num_thread=4)
+    try:
+        parsed = await parser.parse(
+            "rickshaw 60tk cash desc: RUET to aunt's home",
+            today=date(2026, 12, 22),
+            wallets=["cash", "bkash"],
+        )
+    finally:
+        await parser.aclose()
+
+    assert route.called
+    sent_payload = json.loads(route.calls[0].request.content)
+    # Stripped 'desc: ...' before sending to Ollama
+    assert sent_payload["messages"][1]["content"] == "rickshaw 60tk cash"
+    assert parsed.intent == "log"
+    assert parsed.entries[0].description == "RUET to aunt's home"

@@ -128,8 +128,13 @@ async def test_full_natural_language_lifecycle() -> None:
         assert "Food order" in r6.html
         assert "-100" in r6.html
 
-        # Inline edit amount on rickshaw entry (#1) from 10 -> 25
+        # Inline edit description on rickshaw entry (#1)
         rickshaw_id = r2.logged_txs[0].id
+        ok_desc, desc_html = service.update_entry_description(USER_ID, rickshaw_id, "RUET to aunt's home")
+        assert ok_desc is True
+        assert "Description:</b> RUET to aunt&#x27;s home" in desc_html
+
+        # Inline edit amount on rickshaw entry (#1) from 10 -> 25
         ok, edit_html = service.update_entry_amount(USER_ID, rickshaw_id, "25tk")
         assert ok is True
         assert "25 BDT" in edit_html
@@ -151,7 +156,7 @@ async def test_full_natural_language_lifecycle() -> None:
 def test_inline_keyboards_build_expected_callbacks() -> None:
     kb = build_entry_keyboard(7)
     callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
-    assert callbacks == ["catmenu:7", "walmenu:7", "amtprompt:7", "undo:7"]
+    assert callbacks == ["catmenu:7", "walmenu:7", "amtprompt:7", "descprompt:7", "undo:7"]
 
     cat_kb = build_category_keyboard(7, "expense")
     cat_cbs = [btn.callback_data for row in cat_kb.inline_keyboard for btn in row]
