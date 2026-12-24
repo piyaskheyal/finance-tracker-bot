@@ -49,6 +49,26 @@ class FinanceService:
     def _wallet_balance_map(self, user_id: int) -> dict[int, WalletBalance]:
         return {wb.id: wb for wb in self.db.get_wallet_balances(user_id)}
 
+    def _debt_net_for_tx(self, user_id: int, tx: TransactionRecord) -> Optional[int]:
+        if tx.kind in {"borrow", "lend", "repay", "collect"} and tx.counterparty:
+            return self.db.get_person_net_debt_minor(user_id, tx.counterparty)
+        return None
+
+    def _render_tx_card(
+        self,
+        user_id: int,
+        tx: TransactionRecord,
+        *,
+        header_prefix: str = "Logged",
+    ) -> str:
+        return format_logged_entry(
+            tx,
+            self._wallet_balance_map(user_id),
+            self.currency,
+            header_prefix=header_prefix,
+            debt_net_minor=self._debt_net_for_tx(user_id, tx),
+        )
+
     async def handle_natural_language(self, user_id: int, text: str) -> ServiceResponse:
         self.db.ensure_user_wallets(user_id)
         wallet_names = [slug for slug, _ in self.db.list_wallet_names(user_id)]
@@ -104,7 +124,8 @@ class FinanceService:
                 )
 
             bal_map = self._wallet_balance_map(user_id)
-            html = format_logged_batch(logged, bal_map, self.currency)
+            debt_net = self._debt_net_for_tx(user_id, logged[0]) if len(logged) == 1 else None
+            html = format_logged_batch(logged, bal_map, self.currency, debt_net_minor=debt_net)
             if errors:
                 html += "\n\n<b>Skipped:</b> " + "; ".join(escape(e) for e in errors)
             return ServiceResponse(html=html, logged_txs=logged)
@@ -269,7 +290,7 @@ class FinanceService:
         tx = self.db.get_transaction(user_id, tx_id)
         if tx is None:
             return None
-        return format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix=prefix)
+        return self._render_tx_card(user_id, tx, header_prefix=prefix)
 
     def undo_entry(self, user_id: int, tx_id: int) -> Optional[str]:
         tx = self.db.soft_delete_transaction(user_id, tx_id)
@@ -290,25 +311,25 @@ class FinanceService:
         tx = self.db.restore_transaction(user_id, tx_id)
         if tx is None:
             return None
-        return format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Restored")
+        return self._render_tx_card(user_id, tx, header_prefix="Restored")
 
     def update_entry_category(self, user_id: int, tx_id: int, category: str) -> Optional[str]:
         tx = self.db.update_transaction(user_id, tx_id, category=category)
         if tx is None:
             return None
-        return format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
+        return self._render_tx_card(user_id, tx, header_prefix="Updated")
 
     def update_entry_wallet(self, user_id: int, tx_id: int, wallet_name: str) -> Optional[str]:
         tx = self.db.update_transaction(user_id, tx_id, wallet_name=wallet_name)
         if tx is None:
             return None
-        return format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
+        return self._render_tx_card(user_id, tx, header_prefix="Updated")
 
     def set_entry_iou_only(self, user_id: int, tx_id: int) -> Optional[str]:
         tx = self.db.update_transaction(user_id, tx_id, affects_wallet=False)
         if tx is None:
             return None
-        return format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
+        return self._render_tx_card(user_id, tx, header_prefix="Updated")
 
     def update_entry_amount(self, user_id: int, tx_id: int, amount_text: str) -> tuple[bool, str]:
         cleaned = amount_text.strip().lower()
@@ -324,7 +345,7 @@ class FinanceService:
         tx = self.db.update_transaction(user_id, tx_id, amount_minor=to_minor_units(dec))
         if tx is None:
             return False, f"Transaction #{tx_id} was not found or already undone."
-        return True, format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
+        return True, self._render_tx_card(user_id, tx, header_prefix="Updated")
 
     def update_entry_description(self, user_id: int, tx_id: int, desc_text: str) -> tuple[bool, str]:
         cleaned = " ".join(desc_text.strip().split())
@@ -335,11 +356,10 @@ class FinanceService:
         tx = self.db.update_transaction(user_id, tx_id, description=cleaned)
         if tx is None:
             return False, f"Transaction #{tx_id} was not found or already undone."
-        return True, format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
+        return True, self._render_tx_card(user_id, tx, header_prefix="Updated")
 
     def flip_entry_direction(self, user_id: int, tx_id: int) -> Optional[tuple[TransactionRecord, str]]:
         tx = self.db.flip_debt_direction(user_id, tx_id)
         if tx is None:
             return None
-        html = format_logged_entry(tx, self._wallet_balance_map(user_id), self.currency, header_prefix="Updated")
-        return tx, html
+        return tx, self._render_tx_card(user_id, tx, header_prefix="Updated")

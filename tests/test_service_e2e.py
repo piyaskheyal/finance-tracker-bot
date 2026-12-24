@@ -211,3 +211,35 @@ def test_flip_debt_direction_updates_debt_summary_and_wallet_balance() -> None:
         assert f"flipdir:{tx.id}" not in exp_cbs
     finally:
         db.close()
+
+
+def test_debt_card_displays_live_person_debt_balance_and_settled_state() -> None:
+    db = FinanceDB(":memory:", default_currency="BDT", default_wallet="cash", timezone="Asia/Dhaka")
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b")
+    service = FinanceService(db, parser)
+    try:
+        # Ensure exact-name lookup doesn't mix "Tanvir Siam" with "Siam"
+        db.add_transaction(USER_ID, kind="borrow", amount_minor=480000, counterparty="Tanvir Siam", affects_wallet=False)
+
+        tx1 = db.add_transaction(USER_ID, kind="borrow", amount_minor=5500, counterparty="Shohan", affects_wallet=False)
+        card1 = service.render_entry_html(USER_ID, tx1.id)
+        assert card1 is not None
+        assert "<b>Debt Bal:</b> You owe Shohan 55 BDT" in card1
+
+        # Lending 55 to Shohan nets out the earlier borrow 55 -> Settled (0 BDT)
+        tx2 = db.add_transaction(USER_ID, kind="lend", amount_minor=5500, counterparty="Shohan", wallet_name="bkash")
+        card2 = service.render_entry_html(USER_ID, tx2.id)
+        assert card2 is not None
+        assert "<b>Debt Bal:</b> Settled (0 BDT)" in card2
+
+        # Undo the old borrow -> Shohan now owes you 55 BDT
+        db.soft_delete_transaction(USER_ID, tx1.id)
+        card2_after = service.render_entry_html(USER_ID, tx2.id)
+        assert card2_after is not None
+        assert "<b>Debt Bal:</b> Shohan owes you 55 BDT" in card2_after
+
+        # Verify exact counterparty match (Siam != Tanvir Siam)
+        assert db.get_person_net_debt_minor(USER_ID, "Siam") == 0
+        assert db.get_person_net_debt_minor(USER_ID, "Tanvir Siam") == -480000
+    finally:
+        db.close()

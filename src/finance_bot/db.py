@@ -788,6 +788,26 @@ class FinanceDB:
             results.sort(key=lambda x: (-abs(x.net_minor), x.counterparty.lower()))
         return results
 
+    def get_person_net_debt_minor(self, user_id: int, counterparty: str) -> int:
+        """Return exact net debt in minor units for one counterparty (>0 owes me, <0 I owe, 0 settled)."""
+        sql = """
+        SELECT
+            COALESCE(SUM(CASE WHEN kind = 'lend' THEN amount_minor ELSE 0 END), 0) -
+            COALESCE(SUM(CASE WHEN kind = 'collect' THEN amount_minor ELSE 0 END), 0) -
+            (
+                COALESCE(SUM(CASE WHEN kind = 'borrow' THEN amount_minor ELSE 0 END), 0) -
+                COALESCE(SUM(CASE WHEN kind = 'repay' THEN amount_minor ELSE 0 END), 0)
+            ) AS net_minor
+        FROM transactions
+        WHERE user_id = ?
+          AND deleted_at IS NULL
+          AND kind IN ('borrow', 'lend', 'repay', 'collect')
+          AND lower(trim(counterparty)) = lower(trim(?))
+        """
+        with self._lock:
+            row = self._conn.execute(sql, (user_id, counterparty)).fetchone()
+        return int(row["net_minor"]) if row is not None and row["net_minor"] is not None else 0
+
     def get_stats(self, user_id: int) -> dict[str, int]:
         self.ensure_user_wallets(user_id)
         with self._lock:

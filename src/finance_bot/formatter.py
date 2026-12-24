@@ -129,6 +129,7 @@ def format_logged_entry(
     currency: str = "BDT",
     *,
     header_prefix: str = "Logged",
+    debt_net_minor: Optional[int] = None,
 ) -> str:
     kind_label = KIND_LABELS.get(tx.kind, tx.kind.title())
     lines = [f"<b>{escape(header_prefix)} #{tx.id}</b> ({escape(kind_label)})"]
@@ -160,6 +161,18 @@ def format_logged_entry(
         else:
             lines.append("<b>Wallet:</b> None (IOU only)")
 
+        if tx.kind in {"borrow", "lend", "repay", "collect"} and tx.counterparty and debt_net_minor is not None:
+            if debt_net_minor == 0:
+                lines.append(f"<b>Debt Bal:</b> Settled ({escape(format_amount(0, currency))})")
+            elif debt_net_minor > 0:
+                lines.append(
+                    f"<b>Debt Bal:</b> {escape(tx.counterparty)} owes you {escape(format_amount(debt_net_minor, currency))}"
+                )
+            else:
+                lines.append(
+                    f"<b>Debt Bal:</b> You owe {escape(tx.counterparty)} {escape(format_amount(-debt_net_minor, currency))}"
+                )
+
     lines.append(f"<b>Date:</b> {escape(tx.occurred_at)}")
     return "\n".join(lines)
 
@@ -168,9 +181,11 @@ def format_logged_batch(
     txs: list[TransactionRecord],
     wallet_balances: dict[int, WalletBalance],
     currency: str = "BDT",
+    *,
+    debt_net_minor: Optional[int] = None,
 ) -> str:
     if len(txs) == 1:
-        return format_logged_entry(txs[0], wallet_balances, currency)
+        return format_logged_entry(txs[0], wallet_balances, currency, debt_net_minor=debt_net_minor)
 
     rows: list[list[str]] = []
     total_minor = 0
