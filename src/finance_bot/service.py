@@ -33,6 +33,7 @@ from .parser import OllamaConnectionError, OllamaParser, ParserOutputError
 class ServiceResponse:
     html: str
     logged_txs: list[TransactionRecord] = field(default_factory=list)
+    balance_undo: Optional[tuple[str, int]] = None  # (wallet_slug, previous_balance_minor)
 
 
 class FinanceService:
@@ -135,16 +136,7 @@ class FinanceService:
 
         if parsed.intent == "set_balance" and parsed.balance_update is not None:
             bu = parsed.balance_update
-            try:
-                wb = self.db.set_wallet_balance(user_id, bu.wallet, to_minor_units(bu.amount))
-            except ValueError as exc:
-                return ServiceResponse(html=f"<b>Error:</b> {escape(str(exc))}")
-            return ServiceResponse(
-                html=(
-                    f"<b>Balance updated</b>\n"
-                    f"<b>{escape(wb.display_name)}:</b> {escape(format_amount(wb.balance_minor, self.currency))}"
-                )
-            )
+            return self.set_wallet_balance_with_undo(user_id, bu.wallet, to_minor_units(bu.amount))
 
         hint = parsed.clarification or (
             "I didn't recognize an expense, income, transfer, debt, or query in that message. "
@@ -239,6 +231,32 @@ class FinanceService:
     # ------------------------------------------------------------------
     def get_balances_html(self, user_id: int) -> str:
         return format_balances_table(self.db.get_wallet_balances(user_id), self.currency)
+
+    def set_wallet_balance_with_undo(
+        self,
+        user_id: int,
+        wallet_name: str,
+        target_balance_minor: int,
+    ) -> ServiceResponse:
+        """Set a wallet's balance and return Previous -> New HTML plus undo metadata."""
+        self.db.ensure_user_wallets(user_id)
+        before_map = {w.name: w for w in self.db.get_wallet_balances(user_id)}
+        try:
+            wb = self.db.set_wallet_balance(user_id, wallet_name, target_balance_minor)
+        except ValueError as exc:
+            return ServiceResponse(html=f"<b>Error:</b> {escape(str(exc))}")
+        prev = before_map.get(wb.name)
+        prev_minor = prev.balance_minor if prev is not None else 0
+        prev_str = format_amount(prev_minor, self.currency)
+        new_str = format_amount(wb.balance_minor, self.currency)
+        return ServiceResponse(
+            html=(
+                f"<b>Balance updated</b>\n"
+                f"<b>{escape(wb.display_name)}:</b> {escape(prev_str)} → <b>{escape(new_str)}</b>\n"
+                f"<i>Transaction history is unchanged. Tap Undo to restore {escape(prev_str)}.</i>"
+            ),
+            balance_undo=(wb.name, prev_minor),
+        )
 
     def get_summary_html(self, user_id: int, period_arg: Optional[str] = None) -> str:
         mapping: dict[str, PeriodType] = {

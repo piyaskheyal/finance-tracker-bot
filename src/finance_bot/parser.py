@@ -17,6 +17,7 @@ from .db import WALLET_ALIASES
 from .models import (
     EXPENSE_CATEGORIES,
     INCOME_CATEGORIES,
+    ParsedEntry,
     ParsedMessage,
     ParsedQuery,
 )
@@ -242,11 +243,12 @@ Intents:
 2. "query": query={{"query_type","period","category","wallet","kind","person","limit"}}
    - query_type: balances, debts_owed_by_me, debts_owed_to_me, debts_all, summary, transactions, person_history.
    - period: today, yesterday, this_week, last_7_days, this_month, last_month, this_year, all.
-3. "set_balance": balance_update={{"wallet","amount"}}
+3. "set_balance": balance_update={{"wallet","amount"}} (ONLY for overwriting a wallet's total like "set cash balance 5000"; NEVER for "add balance", "deposit", or "cash in", which are "record" with kind="income")
 4. "unknown": clarification="short hint"
 
 Examples:
 "bought vegetables 100 tk" -> {{"intent":"record","entries":[{{"kind":"expense","amount":100,"category":"Food","description":"Vegetables"}}]}}
+"add balance 1400tk bkash" -> {{"intent":"record","entries":[{{"kind":"income","amount":1400,"category":"Other","description":"Added balance","wallet":"bkash"}}]}}
 "rickshaw fare 60 tk cash from ruet to aunt's home" -> {{"intent":"record","entries":[{{"kind":"expense","amount":60,"category":"Transport","description":"Rickshaw (RUET to aunt's home)","wallet":"cash"}}]}}
 "bus 100 and coffee 80 bkash" -> {{"intent":"record","entries":[{{"kind":"expense","amount":100,"category":"Transport","description":"Bus"}},{{"kind":"expense","amount":80,"category":"Food","description":"Coffee","wallet":"bkash"}}]}}
 "moved 2000 from bank to nagad" -> {{"intent":"record","entries":[{{"kind":"transfer","amount":2000,"category":"Transfer","description":"Bank to Nagad","wallet":"bank","to_wallet":"nagad"}}]}}
@@ -681,6 +683,11 @@ _REPAY_BACK_RE = re.compile(
     re.IGNORECASE,
 )
 _BARE_WALLET_PREFIX_RE = re.compile(r"^(?:from|via|by|in|on|to|with|using)\s+", re.IGNORECASE)
+_ADD_MONEY_RE = re.compile(
+    r"\b(?:add|added|adding|deposit|deposited|top\s*up|topup|cash\s*in|load|loaded|received|got|plus)\b|\+",
+    re.IGNORECASE,
+)
+_SET_BALANCE_EXPLICIT_RE = re.compile(r"\b(?:set|reset)\b", re.IGNORECASE)
 
 
 def _extract_numeric_amounts(text: str) -> set[Decimal]:
@@ -780,6 +787,29 @@ def apply_deterministic_guardrails(
     manual_desc: Optional[str] = None,
 ) -> ParsedMessage:
     """Enforce deterministic English rules on top of small-model JSON output."""
+    # 0. Guard against "add balance 1400tk bkash" / "cash in" being misclassified as set_balance
+    if (
+        parsed.intent == "set_balance"
+        and parsed.balance_update is not None
+        and parsed.balance_update.amount > 0
+        and _ADD_MONEY_RE.search(raw_text)
+        and not _SET_BALANCE_EXPLICIT_RE.search(raw_text)
+    ):
+        logger.info("Converted misclassified set_balance -> income for text: %r", raw_text)
+        parsed = ParsedMessage(
+            intent="log",
+            entries=[
+                ParsedEntry(
+                    kind="income",
+                    amount=parsed.balance_update.amount,
+                    category="Other",
+                    description=manual_desc or "Added balance",
+                    wallet=parsed.balance_update.wallet,
+                    affects_wallet=True,
+                )
+            ],
+        )
+
     if parsed.intent != "log" or not parsed.entries:
         return parsed
 

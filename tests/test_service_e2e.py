@@ -243,3 +243,24 @@ def test_debt_card_displays_live_person_debt_balance_and_settled_state() -> None
         assert db.get_person_net_debt_minor(USER_ID, "Tanvir Siam") == -480000
     finally:
         db.close()
+
+
+def test_set_wallet_balance_returns_previous_and_undo_metadata() -> None:
+    from finance_bot.bot import build_balance_undo_keyboard
+
+    db = FinanceDB(":memory:", default_currency="BDT", default_wallet="cash", timezone="Asia/Dhaka")
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b")
+    service = FinanceService(db, parser)
+    try:
+        db.set_wallet_balance(USER_ID, "bkash", 36000)  # 360 BDT
+        resp = service.set_wallet_balance_with_undo(USER_ID, "bkash", 140000)  # 1,400 BDT
+        assert "360 BDT" in resp.html
+        assert "1,400 BDT" in resp.html
+        assert resp.balance_undo == ("bkash", 36000)
+
+        kb = build_balance_undo_keyboard("bkash", 36000, "BDT")
+        btn = kb.inline_keyboard[0][0]
+        assert btn.callback_data == "undobal:bkash:36000"
+        assert "360 BDT" in btn.text
+    finally:
+        db.close()

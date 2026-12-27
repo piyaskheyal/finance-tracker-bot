@@ -356,3 +356,57 @@ async def test_guardrail_enforces_repay_and_collect_and_preserves_iou_borrow() -
     assert p2.entries[0].counterparty == "Rahim"
     assert p2.entries[0].affects_wallet is False
     assert p2.entries[0].description == "Dinner"
+
+
+@respx.mock
+async def test_guardrail_converts_add_balance_from_set_balance_to_income() -> None:
+    """Reproduces 'add balance 1400tk bkash' misclassified as set_balance -> converted to income."""
+    respx.post("http://ollama.local:11434/api/chat").mock(
+        side_effect=[
+            # 1. "add balance 1400tk bkash" -> LLM mistakenly returns set_balance
+            httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "intent": "set_balance",
+                                "balance_update": {"wallet": "bkash", "amount": 1400},
+                            }
+                        )
+                    }
+                },
+            ),
+            # 2. "set bkash balance 1400" -> explicitly 'set', stays set_balance
+            httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "intent": "set_balance",
+                                "balance_update": {"wallet": "bkash", "amount": 1400},
+                            }
+                        )
+                    }
+                },
+            ),
+        ]
+    )
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b", num_thread=4)
+    try:
+        p1 = await parser.parse("add balance 1400tk bkash", today=date(2026, 12, 27), wallets=["cash", "bkash"])
+        p2 = await parser.parse("set bkash balance 1400", today=date(2026, 12, 27), wallets=["cash", "bkash"])
+    finally:
+        await parser.aclose()
+
+    assert p1.intent == "log"
+    assert len(p1.entries) == 1
+    assert p1.entries[0].kind == "income"
+    assert p1.entries[0].amount == Decimal("1400")
+    assert p1.entries[0].wallet == "bkash"
+    assert p1.entries[0].description == "Added balance"
+
+    assert p2.intent == "set_balance"
+    assert p2.balance_update is not None
+    assert p2.balance_update.amount == Decimal("1400")

@@ -76,6 +76,13 @@ def build_restore_keyboard(tx_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton("Restore", callback_data=f"restore:{tx_id}")]])
 
 
+def build_balance_undo_keyboard(wallet_slug: str, prev_minor: int, currency: str = "BDT") -> InlineKeyboardMarkup:
+    label = f"Undo (Restore {format_amount(prev_minor, currency)})"
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(label, callback_data=f"undobal:{wallet_slug}:{prev_minor}")]]
+    )
+
+
 def build_category_keyboard(tx_id: int, kind: str) -> InlineKeyboardMarkup:
     cats = INCOME_CATEGORIES if kind == "income" else EXPENSE_CATEGORIES
     btns = [InlineKeyboardButton(cat, callback_data=f"setcat:{tx_id}:{cat}") for cat in cats]
@@ -231,17 +238,15 @@ class FinanceTelegramBot:
             await self._send_html(update, "Invalid amount. Example: <code>/setbalance bkash 2500</code>")
             return
 
-        try:
-            wb = self.db.set_wallet_balance(update.effective_user.id, wallet_name, to_minor_units(dec))
-        except ValueError as exc:
-            await self._send_html(update, f"<b>Error:</b> {escape(str(exc))}")
-            return
-
-        await self._send_html(
-            update,
-            f"<b>Balance updated</b>\n"
-            f"<b>{escape(wb.display_name)}:</b> {escape(format_amount(wb.balance_minor, self.settings.default_currency))}",
+        result = self.service.set_wallet_balance_with_undo(
+            update.effective_user.id, wallet_name, to_minor_units(dec)
         )
+        markup = (
+            build_balance_undo_keyboard(result.balance_undo[0], result.balance_undo[1], self.settings.default_currency)
+            if result.balance_undo is not None
+            else None
+        )
+        await self._send_html(update, result.html, reply_markup=markup)
 
     async def cmd_addwallet(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):
@@ -467,7 +472,13 @@ class FinanceTelegramBot:
             await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
 
         result = await self.service.handle_natural_language(user_id, text)
-        markup = build_batch_keyboard(result.logged_txs) if result.logged_txs else None
+        markup: Optional[InlineKeyboardMarkup] = None
+        if result.logged_txs:
+            markup = build_batch_keyboard(result.logged_txs)
+        elif result.balance_undo is not None:
+            markup = build_balance_undo_keyboard(
+                result.balance_undo[0], result.balance_undo[1], self.settings.default_currency
+            )
         await self._send_html(update, result.html, reply_markup=markup)
 
     # ------------------------------------------------------------------
@@ -513,6 +524,22 @@ class FinanceTelegramBot:
                     parse_mode=ParseMode.HTML,
                     reply_markup=build_entry_keyboard(tx.id, kind=tx.kind),
                 )
+            return
+
+        if action == "undobal" and len(parts) == 3:
+            wallet_slug = parts[1]
+            try:
+                prev_minor = int(parts[2])
+                wb = self.db.set_wallet_balance(user_id, wallet_slug, prev_minor)
+            except ValueError as exc:
+                await query.answer(str(exc), show_alert=True)
+                return
+            await query.answer("Balance restored")
+            await query.edit_message_text(
+                f"<b>Balance restored</b>\n"
+                f"<b>{escape(wb.display_name)}:</b> {escape(format_amount(wb.balance_minor, self.settings.default_currency))}",
+                parse_mode=ParseMode.HTML,
+            )
             return
 
         await query.answer()
