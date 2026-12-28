@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal, Optional
 
@@ -259,6 +259,18 @@ class CategorySummaryRow:
 
 
 @dataclass(frozen=True)
+class DebtActivityRow:
+    kind: Literal["borrow", "lend", "repay", "collect"]
+    label: str
+    total_minor: int
+    count: int
+
+    @property
+    def total(self) -> Decimal:
+        return from_minor_units(self.total_minor)
+
+
+@dataclass(frozen=True)
 class PeriodSummary:
     period_label: str
     date_from: Optional[str]
@@ -269,3 +281,8 @@ class PeriodSummary:
     expense_by_category: list[CategorySummaryRow]
     income_by_category: list[CategorySummaryRow]
     transaction_count: int
+    debt_activity: list[DebtActivityRow] = field(default_factory=list)
+    total_lent_minor: int = 0
+    total_borrowed_minor: int = 0
+    total_repaid_minor: int = 0
+    total_collected_minor: int = 0

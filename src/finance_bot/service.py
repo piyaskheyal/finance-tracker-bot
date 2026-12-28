@@ -22,6 +22,7 @@ from .formatter import (
 )
 from .models import (
     ParsedQuery,
+    PeriodSummary,
     PeriodType,
     TransactionRecord,
     WalletBalance,
@@ -55,6 +56,22 @@ class FinanceService:
     @property
     def currency(self) -> str:
         return self.db.default_currency
+
+    def _summary_caption(self, summary: PeriodSummary) -> str:
+        parts = [
+            f"Income: <b>+{escape(format_amount(summary.total_income_minor, self.currency))}</b>",
+            f"Expense: <b>-{escape(format_amount(summary.total_expense_minor, self.currency))}</b>",
+            f"Net: <b>{escape(format_amount(summary.net_minor, self.currency, signed=True))}</b>",
+        ]
+        if summary.total_lent_minor > 0:
+            parts.append(f"Lent: <b>{escape(format_amount(summary.total_lent_minor, self.currency))}</b>")
+        if summary.total_borrowed_minor > 0:
+            parts.append(f"Borrowed: <b>{escape(format_amount(summary.total_borrowed_minor, self.currency))}</b>")
+        if summary.total_repaid_minor > 0:
+            parts.append(f"Repaid: <b>{escape(format_amount(summary.total_repaid_minor, self.currency))}</b>")
+        if summary.total_collected_minor > 0:
+            parts.append(f"Collected: <b>{escape(format_amount(summary.total_collected_minor, self.currency))}</b>")
+        return f"<b>Summary — {escape(summary.period_label)}</b>\n" + " | ".join(parts)
 
     def _wallet_balance_map(self, user_id: int) -> dict[int, WalletBalance]:
         return {wb.id: wb for wb in self.db.get_wallet_balances(user_id)}
@@ -232,13 +249,7 @@ class FinanceService:
             )
             html = format_summary_report(summary, self.currency)
             images = render_summary_images(summary, currency=self.currency)
-            cap = (
-                f"<b>Summary — {escape(summary.period_label)}</b>\n"
-                f"Income: <b>+{escape(format_amount(summary.total_income_minor, self.currency))}</b> | "
-                f"Expense: <b>-{escape(format_amount(summary.total_expense_minor, self.currency))}</b> | "
-                f"Net: <b>{escape(format_amount(summary.net_minor, self.currency, signed=True))}</b>"
-            )
-            return ServiceResponse(html=html, images=images, caption=cap)
+            return ServiceResponse(html=html, images=images, caption=self._summary_caption(summary))
 
         # Default: transactions table
         txs = self.db.query_transactions(
@@ -329,13 +340,7 @@ class FinanceService:
         )
         html = format_summary_report(summary, self.currency)
         images = render_summary_images(summary, currency=self.currency)
-        cap = (
-            f"<b>Summary — {escape(summary.period_label)}</b>\n"
-            f"Income: <b>+{escape(format_amount(summary.total_income_minor, self.currency))}</b> | "
-            f"Expense: <b>-{escape(format_amount(summary.total_expense_minor, self.currency))}</b> | "
-            f"Net: <b>{escape(format_amount(summary.net_minor, self.currency, signed=True))}</b>"
-        )
-        return ServiceResponse(html=html, images=images, caption=cap)
+        return ServiceResponse(html=html, images=images, caption=self._summary_caption(summary))
 
     def get_summary_html(self, user_id: int, period_arg: Optional[str] = None) -> str:
         return self.get_summary_response(user_id, period_arg).html

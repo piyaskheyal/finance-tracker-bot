@@ -113,3 +113,26 @@ def test_transactions_png_paginates_large_tables() -> None:
             _assert_valid_png(data, min_w=700)
     finally:
         db.close()
+
+
+def test_summary_includes_period_debts_even_without_expenses() -> None:
+    db = FinanceDB(":memory:", default_currency="BDT", default_wallet="cash", timezone="Asia/Dhaka")
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b")
+    service = FinanceService(db, parser)
+    try:
+        # Only a debt entry today (no expenses or income)
+        db.add_transaction(
+            USER_ID,
+            kind="lend",
+            amount_minor=to_minor_units(55),
+            counterparty="Shohan",
+            description="Washing",
+            wallet_name="bkash",
+        )
+        resp = service.get_summary_response(USER_ID, "today")
+        assert len(resp.images) == 1
+        _assert_valid_png(resp.images[0][1])
+        assert "Lent (Shohan)" in resp.html
+        assert resp.caption is not None and "Lent: <b>55 BDT</b>" in resp.caption
+    finally:
+        db.close()

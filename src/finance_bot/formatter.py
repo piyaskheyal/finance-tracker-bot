@@ -340,7 +340,7 @@ def format_balances_table(wallets: list[WalletBalance], currency: str = "BDT") -
 def format_summary_report(summary: PeriodSummary, currency: str = "BDT") -> str:
     header = f"<b>Summary — {escape(summary.period_label)}</b>"
     if summary.transaction_count == 0:
-        return f"{header}\n<i>No income or expense records in this period.</i>"
+        return f"{header}\n<i>No transactions recorded in this period.</i>"
 
     overview = render_table(
         ["Metric", currency],
@@ -401,6 +401,20 @@ def format_summary_report(summary: PeriodSummary, currency: str = "BDT") -> str:
             ],
         )
         parts.append(f"<b>Income by Category</b>\n{pre_block(inc_table)}")
+
+    if summary.debt_activity:
+        debt_rows: list[list[str]] = []
+        for row in summary.debt_activity:
+            sign = "-" if row.kind in {"lend", "repay"} else "+"
+            debt_rows.append(
+                [truncate(row.label, 18), str(row.count), f"{sign}{format_number(row.total_minor)}"]
+            )
+        debt_table = render_table(
+            ["Debt Activity", "Cnt", currency],
+            debt_rows,
+            alignments=["l", "r", "r"],
+        )
+        parts.append(f"<b>Debts in Period</b>\n{pre_block(debt_table)}")
 
     return "\n".join(parts)
 
@@ -577,5 +591,7 @@ def format_daily_reminder(
         parts.append(f"• <b>Spent:</b> {escape(format_amount(summary.total_expense_minor, currency))}")
     if summary.total_income_minor > 0:
         parts.append(f"• <b>Income:</b> {escape(format_amount(summary.total_income_minor, currency))}")
+    for row in summary.debt_activity:
+        parts.append(f"• <b>{escape(row.label)}:</b> {escape(format_amount(row.total_minor, currency))}")
     parts.append("\n<i>Did you miss any expense, income, or debt today? Just send it naturally.</i>")
     return "\n".join(parts)

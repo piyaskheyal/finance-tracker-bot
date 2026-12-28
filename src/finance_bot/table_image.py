@@ -423,13 +423,27 @@ def render_summary_images(summary: PeriodSummary, *, currency: str = "BDT") -> l
         KpiItem("Expense", format_amount(-summary.total_expense_minor, currency), TEXT_RED),
         KpiItem("Net", format_amount(summary.net_minor, currency, signed=True), net_color),
     ]
+    if summary.debt_activity:
+        debt_out = summary.total_lent_minor + summary.total_repaid_minor
+        debt_in = summary.total_borrowed_minor + summary.total_collected_minor
+        if summary.total_lent_minor > 0 and debt_in == 0 and summary.total_repaid_minor == 0:
+            kpis.append(KpiItem("Lent", format_amount(summary.total_lent_minor, currency), TEXT_AMBER))
+        elif summary.total_borrowed_minor > 0 and debt_out == 0 and summary.total_collected_minor == 0:
+            kpis.append(KpiItem("Borrowed", format_amount(summary.total_borrowed_minor, currency), TEXT_BLUE))
+        elif debt_out > 0 and debt_in == 0:
+            kpis.append(KpiItem("Debt Out", format_amount(debt_out, currency), TEXT_AMBER))
+        elif debt_in > 0 and debt_out == 0:
+            kpis.append(KpiItem("Debt In", format_amount(debt_in, currency), TEXT_BLUE))
+        else:
+            debt_cnt = sum(r.count for r in summary.debt_activity)
+            kpis.append(KpiItem("Debts", f"{debt_cnt} {'log' if debt_cnt == 1 else 'logs'}", TEXT_AMBER))
 
     rows: list[list[StyledCell]] = []
     for row in summary.expense_by_category:
         pct = f"{(row.total_minor * 100.0 / summary.total_expense_minor):.0f}%" if summary.total_expense_minor > 0 else "0%"
         rows.append(
             [
-                StyledCell(truncate(row.category, 20), color=TEXT_PRIMARY),
+                StyledCell(truncate(row.category, 24), color=TEXT_PRIMARY),
                 StyledCell("Expense", color=TEXT_RED),
                 StyledCell(str(row.count), color=TEXT_MUTED, mono=True),
                 StyledCell(pct, color=TEXT_MUTED, mono=True),
@@ -440,31 +454,55 @@ def render_summary_images(summary: PeriodSummary, *, currency: str = "BDT") -> l
         pct = f"{(row.total_minor * 100.0 / summary.total_income_minor):.0f}%" if summary.total_income_minor > 0 else "0%"
         rows.append(
             [
-                StyledCell(truncate(row.category, 20), color=TEXT_PRIMARY),
+                StyledCell(truncate(row.category, 24), color=TEXT_PRIMARY),
                 StyledCell("Income", color=TEXT_GREEN),
                 StyledCell(str(row.count), color=TEXT_MUTED, mono=True),
                 StyledCell(pct, color=TEXT_MUTED, mono=True),
                 StyledCell(f"+{format_number(row.total_minor)}", color=TEXT_GREEN, mono=True, bold=True),
             ]
         )
+    for row in summary.debt_activity:
+        if row.kind in {"lend", "repay"}:
+            amt_str = f"-{format_number(row.total_minor)}"
+            amt_color = TEXT_AMBER
+        elif row.kind == "collect":
+            amt_str = f"+{format_number(row.total_minor)}"
+            amt_color = TEXT_GREEN
+        else:
+            amt_str = f"+{format_number(row.total_minor)}"
+            amt_color = TEXT_BLUE
+        rows.append(
+            [
+                StyledCell(truncate(row.label, 28), color=TEXT_PRIMARY),
+                StyledCell("Debt", color=TEXT_AMBER),
+                StyledCell(str(row.count), color=TEXT_MUTED, mono=True),
+                StyledCell("—", color=TEXT_MUTED, mono=True),
+                StyledCell(amt_str, color=amt_color, mono=True, bold=True),
+            ]
+        )
 
     footer = [
-        StyledCell("Net Total", color=TEXT_HEADER, bold=True),
+        StyledCell("Inc/Exp Net", color=TEXT_HEADER, bold=True),
         StyledCell("", bold=True),
         StyledCell(str(summary.transaction_count), color=TEXT_HEADER, mono=True, bold=True),
         StyledCell("", bold=True),
         StyledCell(format_number(summary.net_minor, signed=True), color=net_color, mono=True, bold=True),
     ]
 
+    subtitle = f"{summary.transaction_count} {'entry' if summary.transaction_count == 1 else 'entries'}"
+    if summary.debt_activity:
+        debt_cnt = sum(r.count for r in summary.debt_activity)
+        subtitle += f" (incl. {debt_cnt} debt)"
+
     png_bytes = _render_table_card(
         title=f"Summary — {summary.period_label}",
-        subtitle=f"{summary.transaction_count} income & expense entries",
+        subtitle=subtitle,
         headers=["Category", "Type", "Cnt", "Share", currency],
         rows=rows,
         alignments=["l", "l", "r", "r", "r"],
         footer=footer,
         kpis=kpis,
-        min_width=660,
+        min_width=700,
     )
     return [("summary.png", png_bytes)]
 

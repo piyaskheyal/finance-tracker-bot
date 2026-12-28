@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from .models import (
     CategorySummaryRow,
     DEFAULT_WALLETS,
+    DebtActivityRow,
     DebtSummaryRow,
     PeriodSummary,
     PeriodType,
@@ -817,6 +818,79 @@ class FinanceDB:
                 total_income += amount
                 income_cats.append(row_obj)
 
+        # Also summarize debt activity (lend, borrow, repay, collect) in the same period
+        debt_clauses = [
+            "t.user_id = ?",
+            "t.deleted_at IS NULL",
+            "t.kind IN ('borrow', 'lend', 'repay', 'collect')",
+        ]
+        debt_params: list[object] = [user_id]
+        if date_from:
+            debt_clauses.append("t.occurred_at >= ?")
+            debt_params.append(date_from)
+        if date_to:
+            debt_clauses.append("t.occurred_at <= ?")
+            debt_params.append(date_to)
+        if category:
+            debt_clauses.append("lower(t.category) = lower(?)")
+            debt_params.append(category.strip())
+        if wallet_name:
+            slug = normalize_wallet_slug(wallet_name)
+            debt_clauses.append("(lower(w.name) = ? OR lower(w.display_name) = lower(?))")
+            debt_params.extend([slug, wallet_name.strip()])
+
+        debt_sql = f"""
+        SELECT
+            t.kind,
+            COALESCE(NULLIF(TRIM(t.counterparty), ''), 'Unknown') AS person,
+            SUM(t.amount_minor) AS total_minor,
+            COUNT(*) AS tx_count
+        FROM transactions t
+        LEFT JOIN wallets w ON w.id = t.wallet_id
+        WHERE {' AND '.join(debt_clauses)}
+        GROUP BY t.kind, lower(trim(COALESCE(t.counterparty, '')))
+        ORDER BY total_minor DESC
+        """
+        with self._lock:
+            debt_rows_raw = self._conn.execute(debt_sql, debt_params).fetchall()
+
+        debt_by_kind_people: dict[str, list[str]] = {}
+        debt_by_kind_total: dict[str, int] = {}
+        debt_by_kind_count: dict[str, int] = {}
+        for r in debt_rows_raw:
+            k = str(r["kind"])
+            person = str(r["person"])
+            amt = int(r["total_minor"])
+            cnt = int(r["tx_count"])
+            tx_count += cnt
+            debt_by_kind_total[k] = debt_by_kind_total.get(k, 0) + amt
+            debt_by_kind_count[k] = debt_by_kind_count.get(k, 0) + cnt
+            debt_by_kind_people.setdefault(k, []).append(person)
+
+        kind_titles = {
+            "lend": "Lent",
+            "borrow": "Borrowed",
+            "repay": "Repaid",
+            "collect": "Collected",
+        }
+        debt_activity: list[DebtActivityRow] = []
+        for k in ("lend", "borrow", "repay", "collect"):
+            if k not in debt_by_kind_total:
+                continue
+            people = debt_by_kind_people[k]
+            if len(people) <= 2:
+                who = ", ".join(people)
+            else:
+                who = f"{len(people)} people"
+            debt_activity.append(
+                DebtActivityRow(
+                    kind=k,  # type: ignore[arg-type]
+                    label=f"{kind_titles[k]} ({who})",
+                    total_minor=debt_by_kind_total[k],
+                    count=debt_by_kind_count[k],
+                )
+            )
+
         return PeriodSummary(
             period_label=period_label,
             date_from=date_from,
@@ -827,6 +901,11 @@ class FinanceDB:
             expense_by_category=expense_cats,
             income_by_category=income_cats,
             transaction_count=tx_count,
+            debt_activity=debt_activity,
+            total_lent_minor=debt_by_kind_total.get("lend", 0),
+            total_borrowed_minor=debt_by_kind_total.get("borrow", 0),
+            total_repaid_minor=debt_by_kind_total.get("repay", 0),
+            total_collected_minor=debt_by_kind_total.get("collect", 0),
         )
 
     def get_debt_summary(
