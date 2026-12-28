@@ -28,6 +28,12 @@ from .models import (
     to_minor_units,
 )
 from .parser import OllamaConnectionError, OllamaParser, ParserOutputError
+from .table_image import (
+    render_balances_image,
+    render_debts_image,
+    render_summary_images,
+    render_transactions_images,
+)
 
 
 @dataclass
@@ -35,6 +41,8 @@ class ServiceResponse:
     html: str
     logged_txs: list[TransactionRecord] = field(default_factory=list)
     balance_undo: Optional[tuple[str, int]] = None  # (wallet_slug, previous_balance_minor)
+    images: list[tuple[str, bytes]] = field(default_factory=list)
+    caption: Optional[str] = None
 
 
 class FinanceService:
@@ -133,7 +141,7 @@ class FinanceService:
             return ServiceResponse(html=html, logged_txs=logged)
 
         if parsed.intent == "query" and parsed.query is not None:
-            return ServiceResponse(html=self.execute_query(user_id, parsed.query))
+            return self.execute_query_response(user_id, parsed.query)
 
         if parsed.intent == "set_balance" and parsed.balance_update is not None:
             bu = parsed.balance_update
@@ -146,6 +154,9 @@ class FinanceService:
         return ServiceResponse(html=escape(hint))
 
     def execute_query(self, user_id: int, query: ParsedQuery) -> str:
+        return self.execute_query_response(user_id, query).html
+
+    def execute_query_response(self, user_id: int, query: ParsedQuery) -> ServiceResponse:
         self.db.ensure_user_wallets(user_id)
         qtype = query.query_type
 
@@ -159,19 +170,24 @@ class FinanceService:
                 ]
                 if filtered:
                     wallets = filtered
-            return format_balances_table(wallets, self.currency)
+            html = format_balances_table(wallets, self.currency)
+            if not wallets:
+                return ServiceResponse(html=html)
+            total = sum(w.balance_minor for w in wallets)
+            return ServiceResponse(
+                html=html,
+                images=[render_balances_image(wallets, currency=self.currency)],
+                caption=f"<b>Wallet Balances</b> — Total: <b>{escape(format_amount(total, self.currency))}</b>",
+            )
 
         if qtype == "debts_owed_by_me":
-            rows = self.db.get_debt_summary(user_id, direction="owed_by_me", person=query.person)
-            return format_debts_table(rows, direction="owed_by_me", currency=self.currency)
+            return self.get_debts_response(user_id, direction="owed_by_me", person=query.person)
 
         if qtype == "debts_owed_to_me":
-            rows = self.db.get_debt_summary(user_id, direction="owed_to_me", person=query.person)
-            return format_debts_table(rows, direction="owed_to_me", currency=self.currency)
+            return self.get_debts_response(user_id, direction="owed_to_me", person=query.person)
 
         if qtype == "debts_all":
-            rows = self.db.get_debt_summary(user_id, direction="all", person=query.person)
-            return format_debts_table(rows, direction="all", currency=self.currency)
+            return self.get_debts_response(user_id, direction="all", person=query.person)
 
         if qtype == "person_history":
             txs = self.db.query_transactions(
@@ -184,7 +200,14 @@ class FinanceService:
             table_html = format_transactions_table(txs, title, self.currency)
             if debt_rows:
                 table_html += "\n\n" + format_debts_table(debt_rows, direction="all", currency=self.currency)
-            return table_html
+            images = render_transactions_images(txs, title=title, currency=self.currency)
+            if debt_rows:
+                images.append(render_debts_image(debt_rows, direction="all", currency=self.currency))
+            return ServiceResponse(
+                html=table_html,
+                images=images,
+                caption=f"<b>{escape(title)}</b> ({len(txs)} rows)",
+            )
 
         date_from, date_to, period_label = resolve_period(
             query.period,
@@ -207,7 +230,15 @@ class FinanceService:
                 category=query.category,
                 wallet_name=query.wallet,
             )
-            return format_summary_report(summary, self.currency)
+            html = format_summary_report(summary, self.currency)
+            images = render_summary_images(summary, currency=self.currency)
+            cap = (
+                f"<b>Summary — {escape(summary.period_label)}</b>\n"
+                f"Income: <b>+{escape(format_amount(summary.total_income_minor, self.currency))}</b> | "
+                f"Expense: <b>-{escape(format_amount(summary.total_expense_minor, self.currency))}</b> | "
+                f"Net: <b>{escape(format_amount(summary.net_minor, self.currency, signed=True))}</b>"
+            )
+            return ServiceResponse(html=html, images=images, caption=cap)
 
         # Default: transactions table
         txs = self.db.query_transactions(
@@ -225,13 +256,28 @@ class FinanceService:
             title_parts.append(query.category)
         if query.wallet:
             title_parts.append(query.wallet)
-        return format_transactions_table(txs, " · ".join(title_parts), self.currency)
+        title = " · ".join(title_parts)
+        html = format_transactions_table(txs, title, self.currency)
+        images = render_transactions_images(txs, title=title, currency=self.currency)
+        return ServiceResponse(html=html, images=images, caption=f"<b>{escape(title)}</b> ({len(txs)} rows)")
 
     # ------------------------------------------------------------------
     # Direct command & inline-edit helpers
     # ------------------------------------------------------------------
+    def get_balances_response(self, user_id: int) -> ServiceResponse:
+        wallets = self.db.get_wallet_balances(user_id)
+        html = format_balances_table(wallets, self.currency)
+        if not wallets:
+            return ServiceResponse(html=html)
+        total = sum(w.balance_minor for w in wallets)
+        return ServiceResponse(
+            html=html,
+            images=[render_balances_image(wallets, currency=self.currency)],
+            caption=f"<b>Wallet Balances</b> — Total: <b>{escape(format_amount(total, self.currency))}</b>",
+        )
+
     def get_balances_html(self, user_id: int) -> str:
-        return format_balances_table(self.db.get_wallet_balances(user_id), self.currency)
+        return self.get_balances_response(user_id).html
 
     def set_wallet_balance_with_undo(
         self,
@@ -259,7 +305,7 @@ class FinanceService:
             balance_undo=(wb.name, prev_minor),
         )
 
-    def get_summary_html(self, user_id: int, period_arg: Optional[str] = None) -> str:
+    def get_summary_response(self, user_id: int, period_arg: Optional[str] = None) -> ServiceResponse:
         mapping: dict[str, PeriodType] = {
             "today": "today",
             "yesterday": "yesterday",
@@ -281,7 +327,18 @@ class FinanceService:
             date_to=date_to,
             period_label=label,
         )
-        return format_summary_report(summary, self.currency)
+        html = format_summary_report(summary, self.currency)
+        images = render_summary_images(summary, currency=self.currency)
+        cap = (
+            f"<b>Summary — {escape(summary.period_label)}</b>\n"
+            f"Income: <b>+{escape(format_amount(summary.total_income_minor, self.currency))}</b> | "
+            f"Expense: <b>-{escape(format_amount(summary.total_expense_minor, self.currency))}</b> | "
+            f"Net: <b>{escape(format_amount(summary.net_minor, self.currency, signed=True))}</b>"
+        )
+        return ServiceResponse(html=html, images=images, caption=cap)
+
+    def get_summary_html(self, user_id: int, period_arg: Optional[str] = None) -> str:
+        return self.get_summary_response(user_id, period_arg).html
 
     def get_daily_reminder_html(self, user_id: int, *, reminder_time: str = "23:00") -> str:
         date_from, date_to, label = resolve_period("today", self.db.today())
@@ -293,23 +350,31 @@ class FinanceService:
         )
         return format_daily_reminder(summary, currency=self.currency, reminder_time=reminder_time)
 
-    def get_recent_html(self, user_id: int, limit: int = 15) -> str:
+    def get_recent_response(self, user_id: int, limit: int = 15) -> ServiceResponse:
         txs = self.db.query_transactions(user_id, limit=limit)
-        return format_transactions_table(txs, f"Recent Transactions (last {limit})", self.currency)
+        title = f"Recent Transactions (last {limit})"
+        html = format_transactions_table(txs, title, self.currency)
+        images = render_transactions_images(txs, title=title, currency=self.currency)
+        return ServiceResponse(html=html, images=images, caption=f"<b>{escape(title)}</b> ({len(txs)} rows)")
 
-    def get_records_html(self, user_id: int, scope_arg: Optional[str] = None) -> str:
+    def get_recent_html(self, user_id: int, limit: int = 15) -> str:
+        return self.get_recent_response(user_id, limit=limit).html
+
+    def get_records_response(self, user_id: int, scope_arg: Optional[str] = None) -> ServiceResponse:
         try:
             date_from, date_to, label = parse_record_scope(scope_arg, self.db.today())
         except ValueError as exc:
-            return (
-                f"<b>Error:</b> {escape(str(exc))}\n\n"
-                "Examples:\n"
-                "• <code>/record</code> or <code>/record day</code>\n"
-                "• <code>/record yesterday</code>\n"
-                "• <code>/record week</code>\n"
-                "• <code>/record month</code>\n"
-                "• <code>/record 2026-12-25</code> or <code>/record 25-12-2026</code> or <code>/record 25 dec</code>\n"
-                "• <code>/record 2026-11</code>"
+            return ServiceResponse(
+                html=(
+                    f"<b>Error:</b> {escape(str(exc))}\n\n"
+                    "Examples:\n"
+                    "• <code>/record</code> or <code>/record day</code>\n"
+                    "• <code>/record yesterday</code>\n"
+                    "• <code>/record week</code>\n"
+                    "• <code>/record month</code>\n"
+                    "• <code>/record 2026-12-25</code> or <code>/record 25-12-2026</code> or <code>/record 25 dec</code>\n"
+                    "• <code>/record 2026-11</code>"
+                )
             )
         txs = self.db.query_transactions(
             user_id,
@@ -317,12 +382,18 @@ class FinanceService:
             date_to=date_to,
             limit=500,
         )
-        return format_transactions_table(
+        title = f"Record — {label}"
+        html = format_transactions_table(
             txs,
-            f"Record — {label}",
+            title,
             self.currency,
             include_full_notes=True,
         )
+        images = render_transactions_images(txs, title=title, currency=self.currency)
+        return ServiceResponse(html=html, images=images, caption=f"<b>{escape(title)}</b> ({len(txs)} rows)")
+
+    def get_records_html(self, user_id: int, scope_arg: Optional[str] = None) -> str:
+        return self.get_records_response(user_id, scope_arg).html
 
     def export_csv(
         self,
@@ -364,13 +435,38 @@ class FinanceService:
         )
         return result, None
 
+    def get_debts_response(
+        self,
+        user_id: int,
+        direction: Literal["owed_by_me", "owed_to_me", "all"] = "all",
+        person: Optional[str] = None,
+    ) -> ServiceResponse:
+        rows = self.db.get_debt_summary(user_id, direction=direction, person=person)
+        html = format_debts_table(rows, direction=direction, currency=self.currency)
+        if not rows:
+            return ServiceResponse(html=html)
+        img = render_debts_image(rows, direction=direction, currency=self.currency)
+        if direction == "owed_by_me":
+            total = sum(r.i_owe_minor for r in rows)
+            cap = f"<b>Money You Owe</b> — Total: <b>{escape(format_amount(total, self.currency))}</b>"
+        elif direction == "owed_to_me":
+            total = sum(r.owed_to_me_minor for r in rows)
+            cap = f"<b>Money Owed To You</b> — Total: <b>{escape(format_amount(total, self.currency))}</b>"
+        else:
+            owe = sum(r.i_owe_minor for r in rows if r.net_minor < 0)
+            owed = sum(r.owed_to_me_minor for r in rows if r.net_minor > 0)
+            cap = (
+                f"<b>Debt Summary</b> — You owe: <b>{escape(format_amount(owe, self.currency))}</b> | "
+                f"Owed to you: <b>{escape(format_amount(owed, self.currency))}</b>"
+            )
+        return ServiceResponse(html=html, images=[img], caption=cap)
+
     def get_debts_html(
         self,
         user_id: int,
         direction: Literal["owed_by_me", "owed_to_me", "all"] = "all",
     ) -> str:
-        rows = self.db.get_debt_summary(user_id, direction=direction)
-        return format_debts_table(rows, direction=direction, currency=self.currency)
+        return self.get_debts_response(user_id, direction=direction).html
 
     def render_entry_html(self, user_id: int, tx_id: int, prefix: str = "Logged") -> Optional[str]:
         tx = self.db.get_transaction(user_id, tx_id)

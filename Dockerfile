@@ -6,8 +6,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install timezone data so ZoneInfo(Asia/Dhaka) works reliably in slim images
-RUN apt-get update && apt-get install -y --no-install-recommends tzdata \
+# Install timezone data (Asia/Dhaka) and crisp TrueType fonts for PNG table rendering
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml requirements.txt README.md ./

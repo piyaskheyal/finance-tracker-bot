@@ -26,7 +26,7 @@ from .formatter import format_amount, format_help_text, split_telegram_html
 from .models import EXPENSE_CATEGORIES, INCOME_CATEGORIES, TransactionRecord, to_minor_units
 from .parser import OllamaParser
 from .scheduler import DailyScheduler, create_and_send_backup
-from .service import FinanceService
+from .service import FinanceService, ServiceResponse
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +162,32 @@ class FinanceTelegramBot:
                 reply_markup=markup,
             )
 
+    async def _send_response(
+        self,
+        update: Update,
+        response: ServiceResponse,
+        *,
+        reply_markup: Optional[InlineKeyboardMarkup] = None,
+    ) -> None:
+        assert update.effective_message is not None
+        if not response.images:
+            await self._send_html(update, response.html, reply_markup=reply_markup)
+            return
+
+        total = len(response.images)
+        for idx, (filename, png_bytes) in enumerate(response.images):
+            is_last = idx == total - 1
+            buf = io.BytesIO(png_bytes)
+            buf.name = filename
+            caption = (response.caption or "")[:1000] if is_last else None
+            markup = reply_markup if is_last else None
+            await update.effective_message.reply_photo(
+                photo=buf,
+                caption=caption or None,
+                parse_mode=ParseMode.HTML if caption else None,
+                reply_markup=markup,
+            )
+
     # ------------------------------------------------------------------
     # Slash commands
     # ------------------------------------------------------------------
@@ -181,7 +207,7 @@ class FinanceTelegramBot:
             await self._reject_unauthorized(update)
             return
         assert update.effective_user is not None
-        await self._send_html(update, self.service.get_balances_html(update.effective_user.id))
+        await self._send_response(update, self.service.get_balances_response(update.effective_user.id))
 
     async def cmd_summary(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):
@@ -189,7 +215,7 @@ class FinanceTelegramBot:
             return
         assert update.effective_user is not None
         period_arg = context.args[0] if context.args else "month"
-        await self._send_html(update, self.service.get_summary_html(update.effective_user.id, period_arg))
+        await self._send_response(update, self.service.get_summary_response(update.effective_user.id, period_arg))
 
     async def cmd_recent(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):
@@ -202,7 +228,7 @@ class FinanceTelegramBot:
                 limit = max(1, min(int(context.args[0]), 50))
             except ValueError:
                 pass
-        await self._send_html(update, self.service.get_recent_html(update.effective_user.id, limit=limit))
+        await self._send_response(update, self.service.get_recent_response(update.effective_user.id, limit=limit))
 
     async def cmd_record(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):
@@ -210,7 +236,7 @@ class FinanceTelegramBot:
             return
         assert update.effective_user is not None
         scope_arg = " ".join(context.args).strip() if context.args else "day"
-        await self._send_html(update, self.service.get_records_html(update.effective_user.id, scope_arg))
+        await self._send_response(update, self.service.get_records_response(update.effective_user.id, scope_arg))
 
     async def cmd_export(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):
@@ -247,7 +273,7 @@ class FinanceTelegramBot:
                 direction = "owed_by_me"
             elif arg in {"owed", "to_me", "owed_to_me"}:
                 direction = "owed_to_me"
-        await self._send_html(update, self.service.get_debts_html(update.effective_user.id, direction=direction))  # type: ignore[arg-type]
+        await self._send_response(update, self.service.get_debts_response(update.effective_user.id, direction=direction))  # type: ignore[arg-type]
 
     async def cmd_setbalance(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):
@@ -511,7 +537,7 @@ class FinanceTelegramBot:
             markup = build_balance_undo_keyboard(
                 result.balance_undo[0], result.balance_undo[1], self.settings.default_currency
             )
-        await self._send_html(update, result.html, reply_markup=markup)
+        await self._send_response(update, result, reply_markup=markup)
 
     # ------------------------------------------------------------------
     # Inline button callbacks
