@@ -715,7 +715,8 @@ class FinanceDB:
         wallet_name: Optional[str] = None,
         kind: Optional[TransactionKind] = None,
         person: Optional[str] = None,
-        limit: int = 20,
+        limit: Optional[int] = 20,
+        ascending: bool = False,
     ) -> list[TransactionRecord]:
         clauses = ["t.user_id = ?", "t.deleted_at IS NULL"]
         params: list[object] = [user_id]
@@ -743,13 +744,15 @@ class FinanceDB:
             clauses.append("lower(t.counterparty) LIKE lower(?)")
             params.append(f"%{person.strip()}%")
 
-        params.append(max(1, min(limit, 500)))
+        order_dir = "ASC" if ascending else "DESC"
         sql = (
             f"{_TX_SELECT} "
             f"WHERE {' AND '.join(clauses)} "
-            "ORDER BY t.occurred_at DESC, t.id DESC "
-            "LIMIT ?"
+            f"ORDER BY t.occurred_at {order_dir}, t.id {order_dir}"
         )
+        if limit is not None:
+            params.append(max(1, min(limit, 500)))
+            sql += " LIMIT ?"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_tx(r) for r in rows]

@@ -8,6 +8,7 @@ from html import escape
 from typing import Literal, Optional
 
 from .db import FinanceDB, parse_record_scope, resolve_period
+from .exporter import CsvExportResult, render_transactions_csv
 from .formatter import (
     format_amount,
     format_balances_table,
@@ -322,6 +323,46 @@ class FinanceService:
             self.currency,
             include_full_notes=True,
         )
+
+    def export_csv(
+        self,
+        user_id: int,
+        scope_arg: Optional[str] = None,
+    ) -> tuple[Optional[CsvExportResult], Optional[str]]:
+        """Generate a detailed CSV export for any period/date (defaults to 'all')."""
+        effective_scope = scope_arg.strip() if scope_arg and scope_arg.strip() else "all"
+        try:
+            date_from, date_to, label = parse_record_scope(effective_scope, self.db.today())
+        except ValueError as exc:
+            return (
+                None,
+                f"<b>Error:</b> {escape(str(exc))}\n\n"
+                "Examples:\n"
+                "• <code>/export</code> or <code>/export all</code>\n"
+                "• <code>/export day</code> or <code>/export yesterday</code>\n"
+                "• <code>/export week</code> or <code>/export month</code> or <code>/export year</code>\n"
+                "• <code>/export 2026-12-25</code> or <code>/export 25 dec</code> or <code>/export 2026-11</code>",
+            )
+
+        txs = self.db.query_transactions(
+            user_id,
+            date_from=date_from,
+            date_to=date_to,
+            limit=None,
+            ascending=True,
+        )
+        if not txs:
+            return None, f"<b>CSV Export — {escape(label)}</b>\n<i>No transactions found for this period.</i>"
+
+        result = render_transactions_csv(
+            txs,
+            label=label,
+            date_from=date_from,
+            date_to=date_to,
+            today=self.db.today(),
+            currency=self.currency,
+        )
+        return result, None
 
     def get_debts_html(
         self,

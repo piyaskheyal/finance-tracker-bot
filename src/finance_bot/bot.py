@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 from decimal import Decimal, InvalidOperation
 from html import escape
@@ -210,6 +211,29 @@ class FinanceTelegramBot:
         assert update.effective_user is not None
         scope_arg = " ".join(context.args).strip() if context.args else "day"
         await self._send_html(update, self.service.get_records_html(update.effective_user.id, scope_arg))
+
+    async def cmd_export(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            await self._reject_unauthorized(update)
+            return
+        assert update.effective_user is not None
+        assert update.effective_chat is not None
+        scope_arg = " ".join(context.args).strip() if context.args else "all"
+        export, err_html = self.service.export_csv(update.effective_user.id, scope_arg)
+        if err_html is not None or export is None:
+            await self._send_html(update, err_html or "Nothing to export.")
+            return
+
+        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_DOCUMENT)
+        buf = io.BytesIO(export.content_bytes)
+        buf.name = export.filename
+        await context.bot.send_document(
+            chat_id=update.effective_chat.id,
+            document=buf,
+            filename=export.filename,
+            caption=export.caption_html,
+            parse_mode=ParseMode.HTML,
+        )
 
     async def cmd_debts(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):
@@ -708,6 +732,7 @@ class FinanceTelegramBot:
                 BotCommand("balance", "Wallet balances table"),
                 BotCommand("summary", "Spending & income summary"),
                 BotCommand("record", "Detailed records (day/week/month/date)"),
+                BotCommand("export", "Export detailed CSV (all/month/week/date)"),
                 BotCommand("recent", "Recent transactions table"),
                 BotCommand("debts", "Money you owe & owed to you"),
                 BotCommand("setbalance", "Set a wallet's balance"),
@@ -751,6 +776,7 @@ class FinanceTelegramBot:
         app.add_handler(CommandHandler(["balance", "balances", "wallets"], self.cmd_balance))
         app.add_handler(CommandHandler("summary", self.cmd_summary))
         app.add_handler(CommandHandler(["record", "records"], self.cmd_record))
+        app.add_handler(CommandHandler(["export", "csv"], self.cmd_export))
         app.add_handler(CommandHandler(["recent", "table"], self.cmd_recent))
         app.add_handler(CommandHandler(["debts", "owe"], self.cmd_debts))
         app.add_handler(CommandHandler("setbalance", self.cmd_setbalance))

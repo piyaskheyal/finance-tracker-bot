@@ -131,6 +131,7 @@ sudo systemctl enable --now finance-bot
 | `/balance` | Monospace table of all wallet balances |
 | `/summary [today\|week\|month\|last_month\|year\|all]` | Income, expense, net, and category breakdown |
 | `/record [day\|yesterday\|week\|month\|YYYY-MM-DD\|25 dec]` | Detailed transaction table + totals + full notes for any period or date |
+| `/export [all\|day\|yesterday\|week\|month\|year\|YYYY-MM-DD\|25 dec]` | Download a full detailed CSV datasheet (Excel/Sheets UTF-8 BOM, all columns) |
 | `/recent [n]` | Monospace table of the last `n` transactions (default 15) |
 | `/debts [owe\|owed]` | Table of money you owe and money owed to you |
 | `/setbalance <wallet> <amount>` | Set a wallet's current balance (e.g. `/setbalance cash 5000`) |
