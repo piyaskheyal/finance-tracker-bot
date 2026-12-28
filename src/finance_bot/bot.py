@@ -203,6 +203,14 @@ class FinanceTelegramBot:
                 pass
         await self._send_html(update, self.service.get_recent_html(update.effective_user.id, limit=limit))
 
+    async def cmd_record(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            await self._reject_unauthorized(update)
+            return
+        assert update.effective_user is not None
+        scope_arg = " ".join(context.args).strip() if context.args else "day"
+        await self._send_html(update, self.service.get_records_html(update.effective_user.id, scope_arg))
+
     async def cmd_debts(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):
             await self._reject_unauthorized(update)
@@ -699,6 +707,7 @@ class FinanceTelegramBot:
             commands = [
                 BotCommand("balance", "Wallet balances table"),
                 BotCommand("summary", "Spending & income summary"),
+                BotCommand("record", "Detailed records (day/week/month/date)"),
                 BotCommand("recent", "Recent transactions table"),
                 BotCommand("debts", "Money you owe & owed to you"),
                 BotCommand("setbalance", "Set a wallet's balance"),
@@ -741,6 +750,7 @@ class FinanceTelegramBot:
         app.add_handler(CommandHandler(["start", "help"], self.cmd_start))
         app.add_handler(CommandHandler(["balance", "balances", "wallets"], self.cmd_balance))
         app.add_handler(CommandHandler("summary", self.cmd_summary))
+        app.add_handler(CommandHandler(["record", "records"], self.cmd_record))
         app.add_handler(CommandHandler(["recent", "table"], self.cmd_recent))
         app.add_handler(CommandHandler(["debts", "owe"], self.cmd_debts))
         app.add_handler(CommandHandler("setbalance", self.cmd_setbalance))

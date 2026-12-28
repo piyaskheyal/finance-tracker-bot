@@ -228,6 +228,8 @@ def format_transactions_table(
     txs: list[TransactionRecord],
     title: str,
     currency: str = "BDT",
+    *,
+    include_full_notes: bool = False,
 ) -> str:
     if not txs:
         return f"<b>{escape(title)}</b>\n<i>No matching transactions found.</i>"
@@ -235,24 +237,32 @@ def format_transactions_table(
     rows: list[list[str]] = []
     expense_total = 0
     income_total = 0
+    transfer_count = 0
+    debt_count = 0
     other_total = 0
+    long_notes: list[tuple[int, str]] = []
 
     for tx in txs:
         short_date = tx.occurred_at[5:] if len(tx.occurred_at) >= 10 else tx.occurred_at
         if tx.kind == "transfer":
             label = f"{tx.wallet_display or '?'}->{tx.to_wallet_display or '?'}"
             other_total += tx.amount_minor
+            transfer_count += 1
         elif tx.counterparty:
             prefix = KIND_SHORT.get(tx.kind, "")
             note = f" ({tx.description})" if tx.description else ""
             label = f"{prefix}{tx.counterparty}{note}"
             other_total += tx.amount_minor
+            debt_count += 1
         else:
             label = tx.description or tx.category
             if tx.kind == "expense":
                 expense_total += tx.amount_minor
             elif tx.kind == "income":
                 income_total += tx.amount_minor
+
+        if include_full_notes and len(label) > 20:
+            long_notes.append((tx.id, label))
 
         wallet_str = (
             tx.wallet_display
@@ -291,8 +301,20 @@ def format_transactions_table(
         totals.append(f"Income: <b>+{escape(format_amount(income_total, currency))}</b>")
     if expense_total > 0:
         totals.append(f"Expense: <b>-{escape(format_amount(expense_total, currency))}</b>")
+    if income_total > 0 and expense_total > 0:
+        net = income_total - expense_total
+        totals.append(f"Net: <b>{escape(format_amount(net, currency, signed=True))}</b>")
+    if transfer_count > 0:
+        totals.append(f"Transfers: {transfer_count}")
+    if debt_count > 0:
+        totals.append(f"Debts: {debt_count}")
     if totals:
         parts.append(" | ".join(totals))
+    if long_notes:
+        note_lines = ["<b>Full Descriptions:</b>"]
+        for tx_id, full_label in long_notes:
+            note_lines.append(f"• <code>#{tx_id}</code> {escape(full_label)}")
+        parts.append("\n".join(note_lines))
     return "\n".join(parts)
 
 
@@ -513,6 +535,7 @@ def format_help_text(default_currency: str = "BDT", default_wallet: str = "Cash"
     cmds = (
         "/balance — Wallet balances table\n"
         "/summary [today|week|month|all] — Category summary\n"
+        "/record [day|week|month|YYYY-MM-DD] — Detailed records\n"
         "/recent [n] — Recent transactions table\n"
         "/debts — Full debt table (owe & owed)\n"
         "/setbalance &lt;wallet&gt; &lt;amount&gt; — Set wallet balance\n"

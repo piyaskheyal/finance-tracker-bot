@@ -211,3 +211,23 @@ def test_resolve_period_ranges() -> None:
     assert resolve_period("this_month", today)[:2] == ("2026-12-01", "2026-12-22")
     assert resolve_period("last_month", today)[:2] == ("2026-11-01", "2026-11-30")
     assert resolve_period("all", today)[:2] == (None, None)
+
+
+def test_parse_record_scope_named_and_specific_dates() -> None:
+    from finance_bot.db import parse_record_scope
+
+    today = date(2026, 12, 28)  # Monday
+    assert parse_record_scope(None, today)[:2] == ("2026-12-28", "2026-12-28")
+    assert parse_record_scope("day", today)[:2] == ("2026-12-28", "2026-12-28")
+    assert parse_record_scope("yesterday", today)[:2] == ("2026-12-27", "2026-12-27")
+    assert parse_record_scope("week", today)[:2] == ("2026-12-28", "2026-12-28")
+    assert parse_record_scope("month", today)[:2] == ("2026-12-01", "2026-12-28")
+    assert parse_record_scope("2026-12-25", today)[:2] == ("2026-12-25", "2026-12-25")
+    assert parse_record_scope("25-12-2026", today)[:2] == ("2026-12-25", "2026-12-25")
+    assert parse_record_scope("25/12", today)[:2] == ("2026-12-25", "2026-12-25")
+    assert parse_record_scope("25 dec", today)[:2] == ("2026-12-25", "2026-12-25")
+    assert parse_record_scope("dec 25", today)[:2] == ("2026-12-25", "2026-12-25")
+    assert parse_record_scope("2026-11", today)[:2] == ("2026-11-01", "2026-11-30")
+
+    with pytest.raises(ValueError):
+        parse_record_scope("not-a-date", today)

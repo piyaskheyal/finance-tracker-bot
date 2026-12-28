@@ -264,3 +264,59 @@ def test_set_wallet_balance_returns_previous_and_undo_metadata() -> None:
         assert "360 BDT" in btn.text
     finally:
         db.close()
+
+
+def test_record_command_returns_detailed_table_totals_and_full_notes() -> None:
+    db = FinanceDB(":memory:", default_currency="BDT", default_wallet="cash", timezone="Asia/Dhaka")
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b")
+    service = FinanceService(db, parser)
+    try:
+        db.add_transaction(
+            USER_ID,
+            kind="expense",
+            amount_minor=6000,
+            category="Transport",
+            description="Rickshaw fare from RUET to aunt's home",
+            wallet_name="cash",
+            occurred_at="2026-12-25",
+        )
+        db.add_transaction(
+            USER_ID,
+            kind="income",
+            amount_minor=140000,
+            category="Other",
+            description="Added balance",
+            wallet_name="bkash",
+            occurred_at="2026-12-25",
+        )
+        db.add_transaction(
+            USER_ID,
+            kind="expense",
+            amount_minor=10000,
+            category="Food",
+            description="Vegetables",
+            wallet_name="cash",
+            occurred_at="2026-12-26",
+        )
+
+        # Specific date 2026-12-25 includes both Dec 25 rows, excludes Dec 26, shows Net & Full Descriptions
+        html_day = service.get_records_html(USER_ID, "25 dec 2026")
+        assert "Record — 25 Dec 2026" in html_day
+        assert "Added balance" in html_day
+        assert "Vegetables" not in html_day
+        assert "Income: <b>+1,400 BDT</b>" in html_day
+        assert "Expense: <b>-60 BDT</b>" in html_day
+        assert "Net: <b>+1,340 BDT</b>" in html_day
+        assert "Full Descriptions:" in html_day
+        assert "Rickshaw fare from RUET to aunt&#x27;s home" in html_day
+
+        # Whole month 2026-12 includes all 3 rows
+        html_month = service.get_records_html(USER_ID, "2026-12")
+        assert "(3 rows)" in html_month
+        assert "Vegetables" in html_month
+
+        # Invalid date returns helpful usage error
+        html_err = service.get_records_html(USER_ID, "banana")
+        assert "Unrecognized date/period" in html_err
+    finally:
+        db.close()

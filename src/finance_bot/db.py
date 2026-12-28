@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import calendar
+import re
 import sqlite3
 import threading
 from datetime import date, datetime, timedelta
@@ -83,6 +85,106 @@ def resolve_period(
         label_to = date_to or "..."
         return date_from, date_to, f"{label_from} to {label_to}"
     return None, None, "All Time"
+
+
+_MONTH_NAMES: dict[str, int] = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+_ISO_YMD_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+_ISO_YM_RE = re.compile(r"^(\d{4})-(\d{1,2})$")
+_DMY_RE = re.compile(r"^(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?$")
+_D_MON_RE = re.compile(r"^(\d{1,2})\s+([A-Za-z]+)(?:\s+(\d{4}))?$")
+_MON_D_RE = re.compile(r"^([A-Za-z]+)\s+(\d{1,2})(?:,?\s+(\d{4}))?$")
+
+
+def parse_record_scope(raw: Optional[str], today: date) -> tuple[Optional[str], Optional[str], str]:
+    """Parse '/record <scope>' argument into (date_from_iso, date_to_iso, label)."""
+    cleaned = " ".join((raw or "day").strip().split())
+    low = cleaned.lower()
+
+    named_map: dict[str, PeriodType] = {
+        "day": "today",
+        "today": "today",
+        "yesterday": "yesterday",
+        "week": "this_week",
+        "this_week": "this_week",
+        "this week": "this_week",
+        "7d": "last_7_days",
+        "last_7_days": "last_7_days",
+        "month": "this_month",
+        "this_month": "this_month",
+        "this month": "this_month",
+        "last_month": "last_month",
+        "last month": "last_month",
+        "year": "this_year",
+        "this_year": "this_year",
+        "this year": "this_year",
+        "all": "all",
+    }
+    if low in named_map:
+        return resolve_period(named_map[low], today)
+
+    # YYYY-MM-DD
+    m = _ISO_YMD_RE.match(cleaned)
+    if m:
+        d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        iso = d.isoformat()
+        return iso, iso, d.strftime("%d %b %Y (%a)")
+
+    # YYYY-MM (whole month)
+    m = _ISO_YM_RE.match(cleaned)
+    if m:
+        y, mo = int(m.group(1)), int(m.group(2))
+        last_day = calendar.monthrange(y, mo)[1]
+        start = date(y, mo, 1)
+        end = date(y, mo, last_day)
+        return start.isoformat(), end.isoformat(), start.strftime("%B %Y")
+
+    # DD-MM-YYYY, DD/MM/YYYY, DD-MM, DD/MM
+    m = _DMY_RE.match(cleaned)
+    if m:
+        day_num, mo_num = int(m.group(1)), int(m.group(2))
+        y_str = m.group(3)
+        if y_str is None:
+            year_num = today.year
+        elif len(y_str) == 2:
+            year_num = 2000 + int(y_str)
+        else:
+            year_num = int(y_str)
+        d = date(year_num, mo_num, day_num)
+        iso = d.isoformat()
+        return iso, iso, d.strftime("%d %b %Y (%a)")
+
+    # "25 dec" / "25 dec 2026"
+    m = _D_MON_RE.match(cleaned)
+    if m and m.group(2).lower() in _MONTH_NAMES:
+        d = date(int(m.group(3) or today.year), _MONTH_NAMES[m.group(2).lower()], int(m.group(1)))
+        iso = d.isoformat()
+        return iso, iso, d.strftime("%d %b %Y (%a)")
+
+    # "dec 25" / "dec 25 2026"
+    m = _MON_D_RE.match(cleaned)
+    if m and m.group(1).lower() in _MONTH_NAMES:
+        d = date(int(m.group(3) or today.year), _MONTH_NAMES[m.group(1).lower()], int(m.group(2)))
+        iso = d.isoformat()
+        return iso, iso, d.strftime("%d %b %Y (%a)")
+
+    raise ValueError(
+        f"Unrecognized date/period '{cleaned}'. "
+        "Use: day, yesterday, week, month, last_month, year, all, or a date like 2026-12-25, 25-12-2026, 25/12, 25 dec, or 2026-11."
+    )
 
 
 SCHEMA_SQL = """
@@ -641,7 +743,7 @@ class FinanceDB:
             clauses.append("lower(t.counterparty) LIKE lower(?)")
             params.append(f"%{person.strip()}%")
 
-        params.append(max(1, min(limit, 100)))
+        params.append(max(1, min(limit, 500)))
         sql = (
             f"{_TX_SELECT} "
             f"WHERE {' AND '.join(clauses)} "

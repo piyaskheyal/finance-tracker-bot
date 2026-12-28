@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from html import escape
 from typing import Literal, Optional
 
-from .db import FinanceDB, resolve_period
+from .db import FinanceDB, parse_record_scope, resolve_period
 from .formatter import (
     format_amount,
     format_balances_table,
@@ -295,6 +295,33 @@ class FinanceService:
     def get_recent_html(self, user_id: int, limit: int = 15) -> str:
         txs = self.db.query_transactions(user_id, limit=limit)
         return format_transactions_table(txs, f"Recent Transactions (last {limit})", self.currency)
+
+    def get_records_html(self, user_id: int, scope_arg: Optional[str] = None) -> str:
+        try:
+            date_from, date_to, label = parse_record_scope(scope_arg, self.db.today())
+        except ValueError as exc:
+            return (
+                f"<b>Error:</b> {escape(str(exc))}\n\n"
+                "Examples:\n"
+                "• <code>/record</code> or <code>/record day</code>\n"
+                "• <code>/record yesterday</code>\n"
+                "• <code>/record week</code>\n"
+                "• <code>/record month</code>\n"
+                "• <code>/record 2026-12-25</code> or <code>/record 25-12-2026</code> or <code>/record 25 dec</code>\n"
+                "• <code>/record 2026-11</code>"
+            )
+        txs = self.db.query_transactions(
+            user_id,
+            date_from=date_from,
+            date_to=date_to,
+            limit=500,
+        )
+        return format_transactions_table(
+            txs,
+            f"Record — {label}",
+            self.currency,
+            include_full_notes=True,
+        )
 
     def get_debts_html(
         self,
