@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from html import escape
 from typing import Literal, Optional
 
-from .db import FinanceDB, parse_record_scope, resolve_period
+from .db import FinanceDB, format_person_name, parse_record_scope, resolve_period
 from .exporter import CsvExportResult, render_transactions_csv
 from .formatter import (
     format_amount,
@@ -32,6 +32,7 @@ from .parser import OllamaConnectionError, OllamaParser, ParserOutputError
 from .table_image import (
     render_balances_image,
     render_debts_image,
+    render_person_history_images,
     render_summary_images,
     render_transactions_images,
 )
@@ -209,24 +210,9 @@ class FinanceService:
             return self.get_debts_response(user_id, direction="all", person=query.person)
 
         if qtype == "person_history":
-            txs = self.db.query_transactions(
-                user_id,
-                person=query.person,
-                limit=query.limit,
-            )
-            title = f"History — {query.person}" if query.person else "Debt History"
-            debt_rows = self.db.get_debt_summary(user_id, direction="all", person=query.person)
-            table_html = format_transactions_table(txs, title, self.currency)
-            if debt_rows:
-                table_html += "\n\n" + format_debts_table(debt_rows, direction="all", currency=self.currency)
-            images = render_transactions_images(txs, title=title, currency=self.currency)
-            if debt_rows:
-                images.append(render_debts_image(debt_rows, direction="all", currency=self.currency))
-            return ServiceResponse(
-                html=table_html,
-                images=images,
-                caption=f"<b>{escape(title)}</b> ({len(txs)} rows)",
-            )
+            if query.person:
+                return self.get_person_log_response(user_id, query.person)
+            return self.get_debts_response(user_id, direction="all")
 
         date_from, date_to, period_label = resolve_period(
             query.period,
@@ -474,6 +460,85 @@ class FinanceService:
         direction: Literal["owed_by_me", "owed_to_me", "all"] = "all",
     ) -> str:
         return self.get_debts_response(user_id, direction=direction).html
+
+    def get_person_log_response(self, user_id: int, person_query: str) -> ServiceResponse:
+        """Return detailed debt log (with descriptions & net balance) for a person."""
+        cleaned = " ".join(person_query.strip().split())
+        if not cleaned:
+            return ServiceResponse(html="Usage: <code>/person &lt;name&gt;</code> (e.g. <code>/person Tanvir</code>)")
+
+        known = self.db.list_counterparties_with_net(user_id)
+        # Resolve exact match or unique word match (e.g. "tanvir" -> "Tanvir Siam")
+        display_name = format_person_name(cleaned)
+        matched_exact = [k for k in known if k.lower() == cleaned.lower()]
+        if matched_exact:
+            display_name = matched_exact[0]
+        else:
+            q_words = set(cleaned.lower().split())
+            word_matches = [k for k in known if q_words.issubset(set(k.lower().split()))]
+            if len(word_matches) == 1:
+                display_name = word_matches[0]
+
+        txs = self.db.query_transactions(user_id, person=display_name, limit=200)
+        if not txs and display_name.lower() != cleaned.lower():
+            txs = self.db.query_transactions(user_id, person=cleaned, limit=200)
+        if not txs:
+            return ServiceResponse(
+                html=f"<b>Debt Log — {escape(display_name)}</b>\n<i>No debt entries found for {escape(display_name)}.</i>"
+            )
+
+        # Use the matched counterparty name from rows if exact match found
+        canonical = txs[0].counterparty or display_name
+        net_minor = self.db.get_person_net_debt_minor(user_id, canonical)
+        title = f"Debt Log — {canonical}"
+        html = format_transactions_table(txs, title, self.currency, include_full_notes=True)
+        if net_minor < 0:
+            net_str = f"You owe {canonical}: <b>{escape(format_amount(-net_minor, self.currency))}</b>"
+        elif net_minor > 0:
+            net_str = f"{canonical} owes you: <b>{escape(format_amount(net_minor, self.currency))}</b>"
+        else:
+            net_str = f"Settled (<b>{escape(format_amount(0, self.currency))}</b>)"
+
+        images = render_person_history_images(
+            txs,
+            person_name=canonical,
+            net_minor=net_minor,
+            currency=self.currency,
+        )
+        caption = f"<b>{escape(title)}</b> ({len(txs)} rows)\n{net_str}\n<i>Tip: /edit &lt;id&gt; amount|person|desc &lt;value&gt;</i>"
+        return ServiceResponse(html=f"{html}\n{net_str}", images=images, caption=caption)
+
+    def update_entry_person(self, user_id: int, tx_id: int, person_text: str) -> tuple[bool, str]:
+        cleaned = format_person_name(person_text)
+        if not cleaned:
+            return False, "Please send a valid person name (e.g. <code>Tanvir Siam</code>)."
+        try:
+            tx = self.db.update_transaction(user_id, tx_id, counterparty=cleaned)
+        except ValueError as exc:
+            return False, f"<b>Error:</b> {escape(str(exc))}"
+        if tx is None:
+            return False, f"Transaction #{tx_id} was not found or already undone."
+        return True, self._render_tx_card(user_id, tx, header_prefix="Updated")
+
+    def rename_person_html(self, user_id: int, old_name: str, new_name: str) -> str:
+        try:
+            canonical_new, count = self.db.rename_counterparty(user_id, old_name, new_name)
+        except ValueError as exc:
+            return f"<b>Error:</b> {escape(str(exc))}"
+        if count == 0:
+            return f"No active debt entries found for <b>{escape(format_person_name(old_name))}</b>."
+        net_minor = self.db.get_person_net_debt_minor(user_id, canonical_new)
+        if net_minor < 0:
+            bal = f"You owe {canonical_new} {format_amount(-net_minor, self.currency)}"
+        elif net_minor > 0:
+            bal = f"{canonical_new} owes you {format_amount(net_minor, self.currency)}"
+        else:
+            bal = f"Settled ({format_amount(0, self.currency)})"
+        return (
+            f"<b>Renamed / Merged Person</b>\n"
+            f"Updated <b>{count}</b> {'entry' if count == 1 else 'entries'} → <b>{escape(canonical_new)}</b>\n"
+            f"<b>Debt Bal:</b> {escape(bal)}"
+        )
 
     def render_entry_html(self, user_id: int, tx_id: int, prefix: str = "Logged") -> Optional[str]:
         tx = self.db.get_transaction(user_id, tx_id)

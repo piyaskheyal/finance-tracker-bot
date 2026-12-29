@@ -44,14 +44,20 @@ _FLIP_LABELS: dict[str, str] = {
 
 
 def build_entry_keyboard(tx_id: int, *, kind: Optional[str] = None) -> InlineKeyboardMarkup:
+    is_debt = kind in _FLIP_LABELS
+    top_left = (
+        InlineKeyboardButton("Edit Person", callback_data=f"personprompt:{tx_id}")
+        if is_debt
+        else InlineKeyboardButton("Edit Category", callback_data=f"catmenu:{tx_id}")
+    )
     bottom_row: list[InlineKeyboardButton] = []
-    if kind in _FLIP_LABELS:
+    if is_debt and kind is not None:
         bottom_row.append(InlineKeyboardButton(_FLIP_LABELS[kind], callback_data=f"flipdir:{tx_id}"))
     bottom_row.append(InlineKeyboardButton("Undo", callback_data=f"undo:{tx_id}"))
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("Edit Category", callback_data=f"catmenu:{tx_id}"),
+                top_left,
                 InlineKeyboardButton("Edit Wallet", callback_data=f"walmenu:{tx_id}"),
             ],
             [
@@ -486,6 +492,69 @@ class FinanceTelegramBot:
         markup = self._entry_keyboard(update.effective_user.id, tx_id) if ok else None
         await self._send_html(update, html, reply_markup=markup)
 
+    async def cmd_person(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            await self._reject_unauthorized(update)
+            return
+        assert update.effective_user is not None
+        person_arg = " ".join(context.args).strip() if context.args else ""
+        await self._send_response(update, self.service.get_person_log_response(update.effective_user.id, person_arg))
+
+    async def cmd_edit(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            await self._reject_unauthorized(update)
+            return
+        assert update.effective_user is not None
+        if not context.args or len(context.args) < 3:
+            await self._send_html(
+                update,
+                "Usage: <code>/edit &lt;id&gt; &lt;person|amount|desc&gt; &lt;new value&gt;</code>\n"
+                "Examples:\n"
+                "• <code>/edit 42 person Tanvir Siam</code>\n"
+                "• <code>/edit 42 amount 150</code>\n"
+                "• <code>/edit 42 desc Food</code>",
+            )
+            return
+        raw_id = context.args[0].lstrip("#")
+        if not raw_id.isdigit():
+            await self._send_html(update, "First argument must be a transaction ID (e.g. <code>/edit 42 amount 150</code>).")
+            return
+        tx_id = int(raw_id)
+        field = context.args[1].strip().lower()
+        value = " ".join(context.args[2:]).strip()
+        uid = update.effective_user.id
+
+        if field in {"person", "name", "counterparty"}:
+            ok, html = self.service.update_entry_person(uid, tx_id, value)
+        elif field in {"amount", "amt", "price", "tk"}:
+            ok, html = self.service.update_entry_amount(uid, tx_id, value)
+        elif field in {"desc", "description", "note"}:
+            ok, html = self.service.update_entry_description(uid, tx_id, value)
+        else:
+            await self._send_html(update, "Editable fields: <code>person</code>, <code>amount</code>, or <code>desc</code>.")
+            return
+
+        markup = self._entry_keyboard(uid, tx_id) if ok else None
+        await self._send_html(update, html, reply_markup=markup)
+
+    async def cmd_rename(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            await self._reject_unauthorized(update)
+            return
+        assert update.effective_user is not None
+        raw = " ".join(context.args).strip() if context.args else ""
+        sep = "->" if "->" in raw else ("|" if "|" in raw else None)
+        if not sep:
+            await self._send_html(
+                update,
+                "Usage: <code>/rename &lt;old name&gt; -&gt; &lt;new name&gt;</code>\n"
+                "Example: <code>/rename tanvir -&gt; Tanvir Siam</code>",
+            )
+            return
+        old_name, new_name = [p.strip() for p in raw.split(sep, 1)]
+        html = self.service.rename_person_html(update.effective_user.id, old_name, new_name)
+        await self._send_html(update, html)
+
     # ------------------------------------------------------------------
     # Natural-language message handler
     # ------------------------------------------------------------------
@@ -501,11 +570,13 @@ class FinanceTelegramBot:
 
         user_id = update.effective_user.id
 
-        # Check if we are waiting for a corrected amount or description from an inline button
+        # Check if we are waiting for a corrected amount, description, or person from an inline button
         if user_id in self._pending_edits:
             field, tx_id, orig_chat_id, orig_msg_id = self._pending_edits[user_id]
             if field == "amount":
                 ok, response_html = self.service.update_entry_amount(user_id, tx_id, text)
+            elif field == "person":
+                ok, response_html = self.service.update_entry_person(user_id, tx_id, text)
             else:
                 ok, response_html = self.service.update_entry_description(user_id, tx_id, text)
             if not ok:
@@ -522,7 +593,7 @@ class FinanceTelegramBot:
                 )
             except BadRequest:
                 pass
-            label = "amount" if field == "amount" else "description"
+            label = {"amount": "amount", "person": "person name"}.get(field, "description")
             await self._send_html(update, f"Updated {label} for <b>#{tx_id}</b>.")
             return
 
@@ -685,6 +756,20 @@ class FinanceTelegramBot:
                 )
             return
 
+        if action == "personprompt" and len(parts) >= 2:
+            tx_id = int(parts[1])
+            if query.message:
+                self._pending_edits[user_id] = ("person", tx_id, query.message.chat_id, query.message.message_id)
+                cancel_kb = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("Cancel", callback_data=f"editcancel:{tx_id}")]]
+                )
+                await query.edit_message_reply_markup(reply_markup=cancel_kb)
+                await query.message.reply_text(
+                    f"Send the new person name for <b>#{tx_id}</b> (e.g. <code>Tanvir Siam</code>):",
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+
         if action in {"amtcancel", "editcancel"} and len(parts) >= 2:
             tx_id = int(parts[1])
             self._pending_edits.pop(user_id, None)
@@ -761,6 +846,9 @@ class FinanceTelegramBot:
                 BotCommand("export", "Export detailed CSV (all/month/week/date)"),
                 BotCommand("recent", "Recent transactions table"),
                 BotCommand("debts", "Money you owe & owed to you"),
+                BotCommand("person", "Detailed debt log for one person"),
+                BotCommand("edit", "Edit entry person, amount, or desc"),
+                BotCommand("rename", "Rename/merge a person across debts"),
                 BotCommand("setbalance", "Set a wallet's balance"),
                 BotCommand("addwallet", "Add a new wallet"),
                 BotCommand("desc", "Edit an entry's description"),
@@ -805,6 +893,9 @@ class FinanceTelegramBot:
         app.add_handler(CommandHandler(["export", "csv"], self.cmd_export))
         app.add_handler(CommandHandler(["recent", "table"], self.cmd_recent))
         app.add_handler(CommandHandler(["debts", "owe"], self.cmd_debts))
+        app.add_handler(CommandHandler(["person", "personlog"], self.cmd_person))
+        app.add_handler(CommandHandler("edit", self.cmd_edit))
+        app.add_handler(CommandHandler("rename", self.cmd_rename))
         app.add_handler(CommandHandler("setbalance", self.cmd_setbalance))
         app.add_handler(CommandHandler("addwallet", self.cmd_addwallet))
         app.add_handler(CommandHandler(["desc", "description"], self.cmd_desc))

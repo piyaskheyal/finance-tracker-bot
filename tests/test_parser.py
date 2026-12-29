@@ -504,12 +504,12 @@ async def test_guardrail_handles_returned_gave_multiword_and_partial_known_names
         await parser.aclose()
 
     assert p1.entries[0].kind == "repay"
-    assert p1.entries[0].counterparty == "tanvir siam"
+    assert p1.entries[0].counterparty == "Tanvir Siam"
     assert p1.entries[0].wallet == "cash"
     assert p1.entries[0].category == "Debt"
 
     assert p2.entries[0].kind == "repay"
-    assert p2.entries[0].counterparty == "tanvir siam"
+    assert p2.entries[0].counterparty == "Tanvir Siam"
     assert p2.entries[0].wallet == "bkash"
     assert p2.entries[0].category == "Debt"
 

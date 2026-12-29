@@ -320,3 +320,67 @@ def test_record_command_returns_detailed_table_totals_and_full_notes() -> None:
         assert "Unrecognized date/period" in html_err
     finally:
         db.close()
+
+
+def test_person_title_case_edit_rename_and_person_log_png() -> None:
+    import io
+    from PIL import Image
+
+    db = FinanceDB(":memory:", default_currency="BDT", default_wallet="cash", timezone="Asia/Dhaka")
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b")
+    service = FinanceService(db, parser)
+    try:
+        # Lowercase names saved as Title Case
+        tx1 = db.add_transaction(
+            USER_ID,
+            kind="borrow",
+            amount_minor=480000,
+            counterparty="tanvir siam",
+            description="Rent split",
+            affects_wallet=False,
+            occurred_at="2026-12-20",
+        )
+        assert tx1.counterparty == "Tanvir Siam"
+
+        tx2 = db.add_transaction(
+            USER_ID,
+            kind="repay",
+            amount_minor=10000,
+            counterparty="tanvir",
+            description="Food",
+            wallet_name="bkash",
+            occurred_at="2026-12-29",
+        )
+        assert tx2.counterparty == "Tanvir"
+
+        # Debt keyboard has Edit Person (not Edit Category)
+        kb_debt = build_entry_keyboard(tx2.id, kind="repay")
+        cbs = [btn.callback_data for row in kb_debt.inline_keyboard for btn in row]
+        assert f"personprompt:{tx2.id}" in cbs
+        assert f"catmenu:{tx2.id}" not in cbs
+
+        # Bulk rename/merge "tanvir" -> "Tanvir Siam"
+        rename_html = service.rename_person_html(USER_ID, "tanvir", "tanvir siam")
+        assert "Updated <b>1</b> entry" in rename_html
+        assert "Tanvir Siam" in rename_html
+        assert "4,700 BDT" in rename_html
+
+        # Single-entry Edit Person & Edit Amount
+        ok_p, p_html = service.update_entry_person(USER_ID, tx2.id, "shohan")
+        assert ok_p is True and "Shohan" in p_html
+        ok_p2, _ = service.update_entry_person(USER_ID, tx2.id, "tanvir siam")
+        assert ok_p2 is True
+        ok_a, a_html = service.update_entry_amount(USER_ID, tx2.id, "200")
+        assert ok_a is True and "4,600 BDT" in a_html
+
+        # /person tanvir -> resolves to Tanvir Siam, includes Food & Rent split, returns valid PNG
+        plog = service.get_person_log_response(USER_ID, "tanvir")
+        assert len(plog.images) == 1
+        assert "Tanvir Siam" in plog.html
+        assert "Food" in plog.html
+        assert "Rent split" in plog.html
+        with Image.open(io.BytesIO(plog.images[0][1])) as im:
+            assert im.format == "PNG"
+            assert im.size[0] >= 700
+    finally:
+        db.close()

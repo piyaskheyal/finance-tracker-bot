@@ -134,6 +134,9 @@ sudo systemctl enable --now finance-bot
 | `/export [all\|day\|yesterday\|week\|month\|year\|YYYY-MM-DD\|25 dec]` | Download a full detailed CSV datasheet (Excel/Sheets UTF-8 BOM, all columns) |
 | `/recent [n]` | Monospace table of the last `n` transactions (default 15) |
 | `/debts [owe\|owed]` | Table of money you owe and money owed to you |
+| `/person <name>` | Detailed PNG debt log (with descriptions & net balance) for one person |
+| `/edit <id> <person\|amount\|desc> <value>` | Edit person name, amount, or description of any entry by ID |
+| `/rename <old> -> <new>` | Rename or merge a person across all debt entries |
 | `/setbalance <wallet> <amount>` | Set a wallet's current balance (e.g. `/setbalance cash 5000`) |
 | `/addwallet <name>` | Add a custom wallet (e.g. `/addwallet Rocket`) |
 | `/desc <id> <text>` | Set or edit the description of any transaction by ID |

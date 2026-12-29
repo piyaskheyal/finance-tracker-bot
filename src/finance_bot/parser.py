@@ -13,7 +13,7 @@ from typing import Any, Optional
 import httpx
 from pydantic import ValidationError
 
-from .db import WALLET_ALIASES
+from .db import WALLET_ALIASES, format_person_name
 from .models import (
     EXPENSE_CATEGORIES,
     INCOME_CATEGORIES,
@@ -918,21 +918,21 @@ def _resolve_known_person(
     known_people: dict[str, int],
 ) -> tuple[str, Optional[int]]:
     """Resolve a person name (exact or unambiguous word match) against existing DB counterparties."""
-    cleaned = " ".join(candidate.strip().split())
+    cleaned = format_person_name(candidate)
     low = cleaned.lower()
 
     # 1. Exact case-insensitive match
     for name, net in known_people.items():
         if name.strip().lower() == low:
-            return name, net
+            return format_person_name(name), net
 
-    # 2. Unique word/substring match (e.g. "tanvir" -> "tanvir siam")
+    # 2. Unique word/substring match (e.g. "tanvir" -> "Tanvir Siam")
     cand_words = set(low.split())
     matches: list[tuple[str, int]] = []
     for name, net in known_people.items():
         name_words = set(name.strip().lower().split())
         if cand_words and cand_words.issubset(name_words):
-            matches.append((name, net))
+            matches.append((format_person_name(name), net))
     if len(matches) == 1:
         return matches[0]
 
@@ -1125,10 +1125,13 @@ def apply_deterministic_guardrails(
                 entry.affects_wallet = True
                 debt_forced = True
 
-        # Always normalize an LLM-extracted counterparty against known_people (e.g. "tanvir" -> "tanvir siam")
-        if entry.counterparty and people_map:
-            resolved_name, _ = _resolve_known_person(entry.counterparty, people_map)
-            entry.counterparty = resolved_name
+        # Always normalize an LLM-extracted counterparty to Title Case and known_people
+        if entry.counterparty:
+            if people_map:
+                resolved_name, _ = _resolve_known_person(entry.counterparty, people_map)
+                entry.counterparty = resolved_name
+            else:
+                entry.counterparty = format_person_name(entry.counterparty)
 
         # 3. Explicit wallet extraction & description cleanup
         if entry.kind != "transfer":
@@ -1143,10 +1146,12 @@ def apply_deterministic_guardrails(
                 reason = _extract_for_reason(raw_text) if entry.kind in {"borrow", "lend", "repay", "collect"} else None
                 stripped_desc = _BARE_WALLET_PREFIX_RE.sub("", (entry.description or "").strip()).strip().lower()
                 known_wallet_words = set(WALLET_ALIASES.keys()) | {w.lower() for w in wallets}
-                if stripped_desc in known_wallet_words or (debt_forced and original_kind not in {"borrow", "lend", "repay", "collect"}):
-                    entry.description = reason or _default_debt_description(entry.kind, entry.counterparty)
-                elif reason and entry.description.lower().startswith(("lent to ", "borrowed from ", "repaid ", "collected from ")):
+                if reason and reason.lower() not in (entry.description or "").lower():
                     entry.description = reason
+                elif stripped_desc in known_wallet_words or (debt_forced and original_kind not in {"borrow", "lend", "repay", "collect"}):
+                    entry.description = reason or _default_debt_description(entry.kind, entry.counterparty)
+                elif not entry.description and entry.kind in {"borrow", "lend", "repay", "collect"}:
+                    entry.description = _default_debt_description(entry.kind, entry.counterparty)
 
         if manual_desc:
             entry.description = manual_desc

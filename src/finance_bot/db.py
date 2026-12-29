@@ -50,6 +50,12 @@ def normalize_wallet_slug(name: str) -> str:
     return cleaned.replace(" ", "_")
 
 
+def format_person_name(name: str) -> str:
+    """Normalize a person's name so every word starts with a capital letter ('tanvir siam' -> 'Tanvir Siam')."""
+    words = [w for w in name.strip().split() if w]
+    return " ".join(w[0].upper() + w[1:] for w in words)
+
+
 def resolve_period(
     period: PeriodType,
     today: date,
@@ -468,7 +474,7 @@ class FinanceDB:
             to_wallet_name=str(row["to_wallet_name"]) if row["to_wallet_name"] is not None else None,
             to_wallet_display=str(row["to_wallet_display"]) if row["to_wallet_display"] is not None else None,
             affects_wallet=bool(row["affects_wallet"]),
-            counterparty=str(row["counterparty"]) if row["counterparty"] is not None else None,
+            counterparty=format_person_name(str(row["counterparty"])) if row["counterparty"] is not None else None,
             occurred_at=str(row["occurred_at"]),
             raw_text=str(row["raw_text"]),
             created_at=str(row["created_at"]),
@@ -518,7 +524,7 @@ class FinanceDB:
             elif kind in {"borrow", "lend", "repay", "collect"}:
                 if not counterparty or not counterparty.strip():
                     raise ValueError(f"'{kind}' requires a person/counterparty name.")
-                counterparty = " ".join(counterparty.strip().split())
+                counterparty = format_person_name(counterparty)
                 if kind in {"repay", "collect"}:
                     affects_wallet = True
                 if affects_wallet:
@@ -594,6 +600,7 @@ class FinanceDB:
         to_wallet_name: Optional[str] = None,
         amount_minor: Optional[int] = None,
         description: Optional[str] = None,
+        counterparty: Optional[str] = None,
         affects_wallet: Optional[bool] = None,
     ) -> Optional[TransactionRecord]:
         with self._lock:
@@ -636,6 +643,15 @@ class FinanceDB:
                 updates.append("description = ?")
                 params.append(description.strip())
 
+            if counterparty is not None:
+                if existing.kind not in {"borrow", "lend", "repay", "collect"}:
+                    raise ValueError("Only debt entries have a person name.")
+                formatted_person = format_person_name(counterparty)
+                if not formatted_person:
+                    raise ValueError("Person name cannot be empty.")
+                updates.append("counterparty = ?")
+                params.append(formatted_person)
+
             if affects_wallet is not None and wallet_name is None:
                 updates.append("affects_wallet = ?")
                 params.append(1 if affects_wallet else 0)
@@ -655,6 +671,27 @@ class FinanceDB:
                 self._conn.commit()
 
         return self.get_transaction(user_id, tx_id)
+
+    def rename_counterparty(self, user_id: int, old_name: str, new_name: str) -> tuple[str, int]:
+        """Bulk-rename or merge a counterparty across all active debt entries. Returns (canonical_new_name, updated_rows)."""
+        old_clean = " ".join(old_name.strip().split())
+        new_clean = format_person_name(new_name)
+        if not old_clean or not new_clean:
+            raise ValueError("Both old and new person names are required.")
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE transactions
+                SET counterparty = ?
+                WHERE user_id = ?
+                  AND deleted_at IS NULL
+                  AND kind IN ('borrow', 'lend', 'repay', 'collect')
+                  AND lower(trim(counterparty)) = lower(trim(?))
+                """,
+                (new_clean, user_id, old_clean),
+            )
+            self._conn.commit()
+            return new_clean, int(cur.rowcount)
 
     def flip_debt_direction(self, user_id: int, tx_id: int) -> Optional[TransactionRecord]:
         """Flip debt direction: borrow <-> lend, repay <-> collect."""
@@ -859,7 +896,7 @@ class FinanceDB:
         debt_by_kind_count: dict[str, int] = {}
         for r in debt_rows_raw:
             k = str(r["kind"])
-            person = str(r["person"])
+            person = format_person_name(str(r["person"]))
             amt = int(r["total_minor"])
             cnt = int(r["tx_count"])
             tx_count += cnt
@@ -956,7 +993,7 @@ class FinanceDB:
                 continue
             results.append(
                 DebtSummaryRow(
-                    counterparty=str(r["display_name"]),
+                    counterparty=format_person_name(str(r["display_name"])),
                     i_owe_minor=max(0, -net),
                     owed_to_me_minor=max(0, net),
                     net_minor=net,
@@ -1014,7 +1051,7 @@ class FinanceDB:
         """
         with self._lock:
             rows = self._conn.execute(sql, (user_id,)).fetchall()
-        return {str(r["display_name"]): int(r["net_minor"]) for r in rows}
+        return {format_person_name(str(r["display_name"])): int(r["net_minor"]) for r in rows}
 
     def get_stats(self, user_id: int) -> dict[str, int]:
         self.ensure_user_wallets(user_id)

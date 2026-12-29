@@ -606,3 +606,75 @@ def render_debts_image(
         min_width=620,
     )
     return "debts.png", png_bytes
+
+
+def render_person_history_images(
+    txs: list[TransactionRecord],
+    *,
+    person_name: str,
+    net_minor: int,
+    currency: str = "BDT",
+) -> list[tuple[str, bytes]]:
+    """Render a dedicated debt log PNG for a specific person, highlighting Type & Description."""
+    if not txs:
+        return []
+
+    if net_minor < 0:
+        status_label = f"You Owe {person_name}"
+        status_val = format_amount(-net_minor, currency)
+        status_color = TEXT_RED
+    elif net_minor > 0:
+        status_label = f"{person_name} Owes You"
+        status_val = format_amount(net_minor, currency)
+        status_color = TEXT_GREEN
+    else:
+        status_label = "Status"
+        status_val = f"Settled ({format_amount(0, currency)})"
+        status_color = TEXT_BLUE
+
+    kpis = [
+        KpiItem(status_label, status_val, status_color),
+        KpiItem("Total Logs", f"{len(txs)} {'entry' if len(txs) == 1 else 'entries'}", TEXT_PRIMARY),
+    ]
+
+    kind_display: dict[str, tuple[str, str]] = {
+        "lend": ("Lent", TEXT_GREEN),
+        "borrow": ("Borrowed", TEXT_RED),
+        "repay": ("Repaid", TEXT_AMBER),
+        "collect": ("Collected", TEXT_GREEN),
+    }
+
+    total_pages = (len(txs) + MAX_ROWS_PER_PAGE - 1) // MAX_ROWS_PER_PAGE
+    pages: list[tuple[str, bytes]] = []
+    for page_idx in range(total_pages):
+        chunk = txs[page_idx * MAX_ROWS_PER_PAGE : (page_idx + 1) * MAX_ROWS_PER_PAGE]
+        rows: list[list[StyledCell]] = []
+        for tx in chunk:
+            k_label, k_color = kind_display.get(tx.kind, (tx.kind.title(), TEXT_PRIMARY))
+            desc = tx.description or "—"
+            wal = tx.wallet_display if tx.affects_wallet and tx.wallet_display else "IOU"
+            rows.append(
+                [
+                    StyledCell(f"#{tx.id}", color=TEXT_MUTED, mono=True),
+                    StyledCell(tx.occurred_at, color=TEXT_MUTED, mono=True),
+                    StyledCell(k_label, color=k_color, bold=True),
+                    StyledCell(truncate(desc, 34), color=TEXT_PRIMARY),
+                    StyledCell(truncate(wal, 10), color=TEXT_MUTED),
+                    StyledCell(format_number(tx.amount_minor), color=k_color, mono=True, bold=True),
+                ]
+            )
+
+        page_suffix = f" · Page {page_idx + 1}/{total_pages}" if total_pages > 1 else ""
+        subtitle = f"{len(txs)} debt {'entry' if len(txs) == 1 else 'entries'}{page_suffix}"
+        png_bytes = _render_table_card(
+            title=f"Debt Log — {person_name}",
+            subtitle=subtitle,
+            headers=["ID", "Date", "Type", "Description", "Wallet", currency],
+            rows=rows,
+            alignments=["r", "l", "l", "l", "l", "r"],
+            kpis=kpis if page_idx == 0 else None,
+            min_width=760,
+        )
+        fname = f"person_log_p{page_idx + 1}.png" if total_pages > 1 else "person_log.png"
+        pages.append((fname, png_bytes))
+    return pages
