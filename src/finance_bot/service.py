@@ -99,12 +99,14 @@ class FinanceService:
     async def handle_natural_language(self, user_id: int, text: str) -> ServiceResponse:
         self.db.ensure_user_wallets(user_id)
         wallet_names = [slug for slug, _ in self.db.list_wallet_names(user_id)]
+        known_people = self.db.list_counterparties_with_net(user_id)
 
         try:
             parsed = await self.parser.parse(
                 text,
                 today=self.db.today(),
                 wallets=wallet_names,
+                known_people=known_people,
             )
         except OllamaConnectionError as exc:
             return ServiceResponse(

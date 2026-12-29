@@ -992,6 +992,30 @@ class FinanceDB:
             row = self._conn.execute(sql, (user_id, counterparty)).fetchone()
         return int(row["net_minor"]) if row is not None and row["net_minor"] is not None else 0
 
+    def list_counterparties_with_net(self, user_id: int) -> dict[str, int]:
+        """Return {display_name: net_minor} for all known counterparties (>0 owes me, <0 I owe)."""
+        sql = """
+        SELECT
+            MAX(TRIM(counterparty)) AS display_name,
+            COALESCE(SUM(CASE WHEN kind = 'lend' THEN amount_minor ELSE 0 END), 0) -
+            COALESCE(SUM(CASE WHEN kind = 'collect' THEN amount_minor ELSE 0 END), 0) -
+            (
+                COALESCE(SUM(CASE WHEN kind = 'borrow' THEN amount_minor ELSE 0 END), 0) -
+                COALESCE(SUM(CASE WHEN kind = 'repay' THEN amount_minor ELSE 0 END), 0)
+            ) AS net_minor
+        FROM transactions
+        WHERE user_id = ?
+          AND deleted_at IS NULL
+          AND kind IN ('borrow', 'lend', 'repay', 'collect')
+          AND counterparty IS NOT NULL
+          AND TRIM(counterparty) != ''
+        GROUP BY lower(trim(counterparty))
+        ORDER BY COUNT(*) DESC, display_name ASC
+        """
+        with self._lock:
+            rows = self._conn.execute(sql, (user_id,)).fetchall()
+        return {str(r["display_name"]): int(r["net_minor"]) for r in rows}
+
     def get_stats(self, user_id: int) -> dict[str, int]:
         self.ensure_user_wallets(user_id)
         with self._lock:

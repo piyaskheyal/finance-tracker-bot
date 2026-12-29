@@ -410,3 +410,116 @@ async def test_guardrail_converts_add_balance_from_set_balance_to_income() -> No
     assert p2.intent == "set_balance"
     assert p2.balance_update is not None
     assert p2.balance_update.amount == Decimal("1400")
+
+
+@respx.mock
+async def test_guardrail_handles_returned_gave_multiword_and_partial_known_names() -> None:
+    """Tests 'I returned tanvir siam 100tk cash', 'I gave tanvir 100tk bkash', 'I gave Karim 500tk', 'I gave tip 50tk'."""
+    respx.post("http://ollama.local:11434/api/chat").mock(
+        side_effect=[
+            # 1. "I returned tanvir siam 100tk cash" misclassified as expense
+            httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "intent": "record",
+                                "entries": [{"kind": "expense", "amount": 100, "category": "Other", "description": "returned tanvir siam"}],
+                            }
+                        )
+                    }
+                },
+            ),
+            # 2. "I gave tanvir 100tk bkash" misclassified as expense -> resolves tanvir -> tanvir siam & repay (net < 0)
+            httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "intent": "record",
+                                "entries": [{"kind": "expense", "amount": 100, "category": "Other", "description": "gave tanvir"}],
+                            }
+                        )
+                    }
+                },
+            ),
+            # 3. "I gave Karim 500tk bkash" (not owed) -> lend
+            httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "intent": "record",
+                                "entries": [{"kind": "expense", "amount": 500, "category": "Other", "description": "gave Karim"}],
+                            }
+                        )
+                    }
+                },
+            ),
+            # 4. "I gave tip 50tk cash" -> stays expense (tip is not a person)
+            httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "intent": "record",
+                                "entries": [{"kind": "expense", "amount": 50, "category": "Personal", "description": "Tip", "wallet": "cash"}],
+                            }
+                        )
+                    }
+                },
+            ),
+            # 5. "I lend shohan 55tk bkash for washing" -> lend, Shohan, description="Washing"
+            httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "intent": "record",
+                                "entries": [
+                                    {"kind": "lend", "amount": 55, "category": "Debt", "description": "Lent to Shohan", "counterparty": "Shohan", "wallet": "bkash"}
+                                ],
+                            }
+                        )
+                    }
+                },
+            ),
+        ]
+    )
+
+    known_people = {"tanvir siam": -480000, "Shohan": 5500}
+    parser = OllamaParser(base_url="http://ollama.local:11434", model="qwen3:1.7b", num_thread=4)
+    try:
+        p1 = await parser.parse("I returned tanvir siam 100tk cash", today=date(2026, 12, 29), wallets=["cash", "bkash"], known_people=known_people)
+        p2 = await parser.parse("I gave tanvir 100tk bkash", today=date(2026, 12, 29), wallets=["cash", "bkash"], known_people=known_people)
+        p3 = await parser.parse("I gave Karim 500tk bkash", today=date(2026, 12, 29), wallets=["cash", "bkash"], known_people=known_people)
+        p4 = await parser.parse("I gave tip 50tk cash", today=date(2026, 12, 29), wallets=["cash", "bkash"], known_people=known_people)
+        p5 = await parser.parse("I lend shohan 55tk bkash for washing", today=date(2026, 12, 29), wallets=["cash", "bkash"], known_people=known_people)
+    finally:
+        await parser.aclose()
+
+    assert p1.entries[0].kind == "repay"
+    assert p1.entries[0].counterparty == "tanvir siam"
+    assert p1.entries[0].wallet == "cash"
+    assert p1.entries[0].category == "Debt"
+
+    assert p2.entries[0].kind == "repay"
+    assert p2.entries[0].counterparty == "tanvir siam"
+    assert p2.entries[0].wallet == "bkash"
+    assert p2.entries[0].category == "Debt"
+
+    assert p3.entries[0].kind == "lend"
+    assert p3.entries[0].counterparty == "Karim"
+    assert p3.entries[0].wallet == "bkash"
+
+    assert p4.entries[0].kind == "expense"
+    assert p4.entries[0].counterparty is None
+
+    assert p5.entries[0].kind == "lend"
+    assert p5.entries[0].counterparty == "Shohan"
+    assert p5.entries[0].description == "Washing"
